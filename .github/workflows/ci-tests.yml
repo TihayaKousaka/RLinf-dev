@@ -85,6 +85,8 @@ jobs:
               - 'rlinf/utils/__init__.py'
               - 'rlinf/workers/__init__.py'
               - 'toolkits/auto_placement/**'
+              - 'toolkits/pear_distill/**'
+              - 'tests/unit_tests/test_embodied_distillation.py'
             embodied_filter: &embodied
               - *shared
               - 'rlinf/robotics/**'

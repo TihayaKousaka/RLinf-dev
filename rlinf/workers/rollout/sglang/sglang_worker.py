@@ -247,6 +247,9 @@ class SGLangWorker(Worker):
                 "enable_deterministic_inference", False
             ),
         }
+        sampling_backend = self._cfg_rollout.sglang.get("sampling_backend", None)
+        if sampling_backend is not None:
+            version_dependent_args["sampling_backend"] = sampling_backend
         max_mamba_cache_size = self._cfg_rollout.sglang.get(
             "max_mamba_cache_size", None
         )
@@ -595,9 +598,19 @@ class SGLangWorker(Worker):
             return
         await self._backend.sync_weights(pause_mode=self._pause_mode)
         if version is not None:
-            self._weight_version = version
-            if self._session_server_enabled:
-                await self._backend.update_weight_version(version)
+            await self.set_weight_version(version)
+
+    async def set_weight_version(self, version: int) -> None:
+        """Publish the loaded checkpoint version without transferring weights.
+
+        Fixed-checkpoint collection uses version zero; training calls this only
+        after a successful actor weight transfer.
+        """
+        if not self._is_model_instance_entry:
+            return
+        if self._session_server_enabled:
+            await self._backend.update_weight_version(version)
+        self._weight_version = version
 
     async def get_server_url(self) -> Optional[str]:
         """The advertised URL of this instance's engine (or None).

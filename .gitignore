@@ -6,6 +6,7 @@ kernel_meta/
 *.npy
 *.txt
 !requirements/**
+!toolkits/pear_distill/requirements.txt
 !docs/*
 *.DS_Store
 *.out

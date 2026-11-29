@@ -1,0 +1,11 @@
+# Install into the Qwen3.8/SGlang environment, retaining its core version pins.
+ms-swift==4.6.1
+# ml-dtypes 0.7 wheels require the NumPy 2 ABI; robosuite 1.4 uses NumPy 1.
+ml-dtypes==0.5.3
+# Match #1883's native inference stack when resolving Swift dependencies.
+torch==2.14.1
+torchvision==0.29.1
+transformers==5.19.0
+triton==3.8.0
+numpy<2
+pyarrow<26

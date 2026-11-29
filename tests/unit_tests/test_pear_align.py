@@ -832,3 +832,26 @@ def test_disaggregated_pear_configs_compose_and_match_session_server_contract():
         assert cfg.actor.training_backend == "fsdp"
         assert cfg.actor.fsdp_config.strategy == "fsdp2"
         assert cfg.reward.reward_type == "embodied_vlm"
+
+
+def test_incremental_delta_strips_eos_when_template_rewrites_history():
+    from rlinf.data.multimodal_episode import render_incremental_user_delta
+
+    class Processor:
+        tokenizer = SimpleNamespace(eos_token="<|im_end|>")
+
+        def apply_chat_template(self, messages, **kwargs):
+            # A third-party chat template can strip old thinking when a user follows.
+            assistant = (
+                "<think>\n</think>\n__RLINF_A0__"
+                if len(messages) == 3
+                else "__RLINF_A0__"
+            )
+            text = assistant + "<|im_end|>\n"
+            return text if len(messages) == 3 else text + "<|im_start|>user\nnext"
+
+    full, without_eos = render_incremental_user_delta(
+        Processor(), {"role": "user", "content": "next"}, {}
+    )
+    assert full == "<|im_end|>\n<|im_start|>user\nnext"
+    assert without_eos == "\n<|im_start|>user\nnext"

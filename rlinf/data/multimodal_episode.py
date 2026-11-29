@@ -91,12 +91,8 @@ def render_incremental_user_delta(
         pos = extended_text.find(marker)
         delta = extended_text[pos + len(marker) :] if pos >= 0 else extended_text
 
-    # Determine whether the assistant stop token sits at the end of prefix_text.
     tokenizer = getattr(processor, "tokenizer", processor)
     eos_token = getattr(tokenizer, "eos_token", None) or ""
-    if eos_token and prefix_text.rstrip().endswith(eos_token):
-        # The stop token already closed the previous assistant turn inside prefix_text.
-        return delta, delta
     stripped = delta
     if eos_token and delta.startswith(eos_token):
         stripped = delta[len(eos_token) :]

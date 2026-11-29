@@ -1,0 +1,71 @@
+# Fixed-checkpoint collection and evaluation through #1883's native workers.
+# Override rollout.model.model_path, actor.model.model_path, actor.tokenizer.tokenizer_model.
+defaults:
+  - libero_gso_grpo_pear_sglang
+  - _self_
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0
+    rollout: 0
+    reward: 0
+
+runner:
+  only_eval: True
+  experiment_name: pear_distill_collect
+  seq_length: 32768
+
+data:
+  task_suite_name: libero_spatial
+  task_id_filter: [0]
+  rollout_batch_size: 1
+  shuffle: False
+
+algorithm:
+  group_size: 1
+  down_sampling:
+    down_sampling_config:
+      reject_equal_reward: False
+  sampling_params:
+    max_new_tokens: 4096
+
+agentloop:
+  max_turns: 16
+
+tools:
+  embodied_env:
+    max_concurrent_envs: 1
+
+rollout:
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.90
+  enforce_eager: True
+  max_running_requests: 1
+  cuda_graph_max_bs: 1
+  sglang:
+    attention_backend: triton
+    sampling_backend: pytorch
+    decode_log_interval: 100
+    max_mamba_cache_size: 8
+    reasoning_effort: low
+    response_budget: 24576
+  model:
+    reasoning_effort: low
+    max_new_tokens: 4096
+
+actor:
+  model:
+    encoder_seq_length: 32768
+    reasoning_effort: low
+
+distill:
+  gpu_id: null
+  num_episodes: 2
+  output_dir: ./results/pear-distill/collect
+  successes_per_task: null
+  max_attempts_per_task: 200
+  student_model: null
+  student_max_length: 32768
+  resume: False
+  episode_timeout_s: 3600

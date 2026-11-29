@@ -36,6 +36,7 @@ from rlinf.agents.embodied import (
 )
 from rlinf.config import validate_cfg
 from rlinf.runners.async_agent_runner import AsyncAgentRunner
+from rlinf.runners.embodied_vlm_rollout_runner import collection_service_placement
 from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.utils import output_redirector
@@ -65,21 +66,28 @@ def main(cfg) -> None:
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ModelParallelComponentPlacement(cfg, cluster)
 
+    collect_only = bool(cfg.runner.get("only_eval", False))
+
     # Rollout engines (SGLang server backend).
     rollout_worker_cls = get_rollout_backend_worker(cfg)
     rollout_placement_strategy = component_placement.get_strategy("rollout")
-    rollout_group = rollout_worker_cls.create_group(cfg, component_placement).launch(
+    rollout_placements = rollout_placement_strategy.get_placement(cluster)
+    service_placement = collection_service_placement(
+        cfg.distill.get("gpu_id") if collect_only else None, rollout_placements
+    )
+    rollout_group = rollout_worker_cls.create_group(
+        cfg, component_placement, **({"weight_reload": None} if collect_only else {})
+    ).launch(
         cluster,
         name=cfg.rollout.group_name,
         placement_strategy=rollout_placement_strategy,
     )
-    rollout_placements = rollout_placement_strategy.get_placement(cluster)
     rollout_node_ranks = list(
         dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
     )
 
     # Embodied VLM AgentLoop workers on rollout nodes.
-    agentloop_placement_strategy = NodePlacementStrategy(
+    agentloop_placement_strategy = service_placement or NodePlacementStrategy(
         [placement.cluster_node_rank for placement in rollout_placements]
     )
     agentloop_group = EmbodiedVLMAgentLoopWorker.create_group(
@@ -100,7 +108,8 @@ def main(cfg) -> None:
                 if num_servers == 1
                 else f"{cfg.session_server.group_name}_{server_index}"
             ),
-            placement_strategy=NodePlacementStrategy(
+            placement_strategy=service_placement
+            or NodePlacementStrategy(
                 [rollout_node_ranks[server_index % len(rollout_node_ranks)]]
             ),
         )
@@ -112,16 +121,9 @@ def main(cfg) -> None:
         else SGLangRouterWorker.create_group(cfg, cfg.rollout.router).launch(
             cluster,
             name="SessionServerRouter",
-            placement_strategy=NodePlacementStrategy([rollout_node_ranks[0]]),
+            placement_strategy=service_placement
+            or NodePlacementStrategy([rollout_node_ranks[0]]),
         )
-    )
-
-    # Disaggregated FSDP2 multi-agent actor.
-    actor_placement_strategy = component_placement.get_strategy("actor")
-    actor_group = MAFSDPActor.create_group(cfg, component_placement).launch(
-        cluster,
-        name=cfg.actor.group_name,
-        placement_strategy=actor_placement_strategy,
     )
 
     # Embodied episode task dataset for RolloutBuffer.
@@ -137,7 +139,7 @@ def main(cfg) -> None:
     )
 
     # Stateful simulator tool workers placed across rollout nodes.
-    env_tool_placement = NodePlacementStrategy(rollout_node_ranks)
+    env_tool_placement = service_placement or NodePlacementStrategy(rollout_node_ranks)
     tool_workers = {
         EmbodiedEnvToolWorker.create_group(cfg).launch(
             cluster,
@@ -148,6 +150,28 @@ def main(cfg) -> None:
             has_session=True,
         )
     }
+
+    if collect_only:
+        from rlinf.runners.embodied_vlm_rollout_runner import EmbodiedVLMRolloutRunner
+
+        EmbodiedVLMRolloutRunner(
+            cfg,
+            rollout_group,
+            agentloop_group,
+            tool_workers,
+            session_servers,
+            session_router,
+            train_ds,
+        ).run()
+        return
+
+    # Disaggregated FSDP2 multi-agent actor.
+    actor_placement_strategy = component_placement.get_strategy("actor")
+    actor_group = MAFSDPActor.create_group(cfg, component_placement).launch(
+        cluster,
+        name=cfg.actor.group_name,
+        placement_strategy=actor_placement_strategy,
+    )
 
     # RolloutBuffer on the head node owns dataloader, admission, DAPO filtering,
     # and staleness checks.

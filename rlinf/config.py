@@ -2401,6 +2401,9 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
 
     with open_dict(cfg.agentloop):
         cfg.agentloop.setdefault("truncate_response", True)
+    if cfg.runner.get("only_eval", False):
+        # Fixed-checkpoint rollouts do not launch an actor or compute advantages.
+        return cfg
     if not cfg.agentloop.get("is_dynamic_rollout_batch", False):
         raise ValueError("SearchR1 requires agentloop.is_dynamic_rollout_batch=True.")
     if cfg.actor.training_backend == "fsdp" and cfg.algorithm.get(
