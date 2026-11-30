@@ -199,6 +199,8 @@ class SessionServerClient:
         sampling_params: Optional[dict] = None,
         input_ids: Optional[list[int]] = None,
         engine_session: Optional[bool] = None,
+        require_reasoning: Optional[bool] = None,
+        max_thinking_tokens: Optional[int] = None,
     ) -> dict:
         """Run one multimodal / streaming-text generate call on a session.
 
@@ -215,6 +217,10 @@ class SessionServerClient:
             body["input_ids"] = input_ids
         if engine_session is not None:
             body["engine_session"] = engine_session
+        if require_reasoning is not None:
+            body["require_reasoning"] = require_reasoning
+        if max_thinking_tokens is not None:
+            body["max_thinking_tokens"] = max_thinking_tokens
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/generate",

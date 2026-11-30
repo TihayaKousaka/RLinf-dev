@@ -29,6 +29,7 @@ from torch.utils.data import Dataset
 from rlinf.data.embodied_distillation import (
     CollectionSchedule,
     EncodingAuditor,
+    SharedCollectionSchedule,
     episode_to_sample,
     save_episode,
     summarize_episode,
@@ -48,11 +49,18 @@ logger = get_logger()
 
 
 def collection_service_placement(
-    gpu_id: int | None, placements: list[Placement]
-) -> FlexiblePlacementStrategy | None:
-    """Validate single-GPU collection before creating any model workers."""
+    gpu_id: int | None, placements: list[Placement], *, per_gpu: bool = False
+) -> FlexiblePlacementStrategy:
+    """Place local services together or put one simulator worker on each GPU."""
     if gpu_id is None:
-        return None
+        if not placements or any(p.cluster_node_rank != 0 for p in placements):
+            raise ValueError(
+                f"Expected local rollout placements on node 0, found {placements}"
+            )
+        ranks = sorted({rank for p in placements for rank in p.local_hardware_ranks})
+        return FlexiblePlacementStrategy(
+            [[rank] for rank in ranks] if per_gpu else [ranks]
+        )
     if type(gpu_id) is not int or gpu_id < 0:
         raise ValueError(f"Expected a nonnegative physical GPU ID, found {gpu_id!r}")
     if (
@@ -71,9 +79,9 @@ def collection_service_placement(
 class EmbodiedVLMRolloutRunner:
     """Collect/evaluate fixed weights through the existing embodied worker chain.
 
-    Owns session serving and payload consumption. One episode is admitted at a
-    time, with group_size=1; every completed payload is consumed, regardless of
-    reward. No RolloutBuffer, DAPO selection, optimizer, or weight sync runs.
+    Owns session serving and payload consumption. Evaluation and quota collection admit
+    bounded concurrent episodes with group_size=1.
+    Every completed payload is consumed, regardless of reward. No RolloutBuffer, DAPO selection, optimizer, or weight sync runs.
     """
 
     def __init__(
@@ -116,6 +124,11 @@ class EmbodiedVLMRolloutRunner:
 
     def run(self) -> None:
         """Start the native workers, save finite episodes, and stop owned services."""
+        concurrency = int(self.cfg.distill.get("max_concurrent_episodes", 1))
+        if concurrency < 1:
+            raise ValueError(
+                f"Expected positive episode concurrency, found {concurrency}"
+            )
         directory = Path(self.cfg.distill.output_dir).resolve()
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "collector.lock").open("a") as lock:
@@ -136,7 +149,22 @@ class EmbodiedVLMRolloutRunner:
             OmegaConf.save(self.cfg, directory / "config.yaml", resolve=True)
             with ExitStack() as cleanup:
                 self._start(cleanup)
-                self._collect(directory)
+                shared_dir = self.cfg.distill.get("shared_schedule_dir")
+                shared = None
+                if shared_dir is not None:
+                    shared = cleanup.enter_context(
+                        SharedCollectionSchedule(
+                            shared_dir,
+                            int(self.cfg.distill.worker_index),
+                            [
+                                json.loads(self.dataset[i].answer)
+                                for i in range(len(self.dataset))
+                            ],
+                            int(self.cfg.distill.successes_per_task),
+                            int(self.cfg.distill.max_attempts_per_task),
+                        )
+                    )
+                self._collect(directory, shared)
 
     def _start(self, cleanup: ExitStack) -> None:
         cleanup.callback(lambda: self.rollout.stop().wait())
@@ -195,7 +223,9 @@ class EmbodiedVLMRolloutRunner:
             ),
         ).wait()
 
-    def _collect(self, directory: Path) -> None:
+    def _collect(
+        self, directory: Path, shared: SharedCollectionSchedule | None = None
+    ) -> None:
         provenance = OmegaConf.to_container(self.cfg.rollout.model, resolve=True)
         provenance["sampling_params"] = OmegaConf.to_container(
             self.cfg.algorithm.sampling_params, resolve=True
@@ -207,15 +237,21 @@ class EmbodiedVLMRolloutRunner:
             if manifest.exists()
             else []
         )
+        if shared is not None:
+            records = shared.read_records()
         target = self.cfg.distill.get("successes_per_task")
-        schedule, auditor = None, None
+        schedule, auditor = shared, None
         if target is not None:
-            schedule = CollectionSchedule(
-                [json.loads(self.dataset[i].answer) for i in range(len(self.dataset))],
-                int(target),
-                int(self.cfg.distill.max_attempts_per_task),
-                records,
-            )
+            if shared is None:
+                schedule = CollectionSchedule(
+                    [
+                        json.loads(self.dataset[i].answer)
+                        for i in range(len(self.dataset))
+                    ],
+                    int(target),
+                    int(self.cfg.distill.max_attempts_per_task),
+                    records,
+                )
             auditor = EncodingAuditor(
                 str(self.cfg.distill.student_model),
                 int(self.cfg.distill.student_max_length),
@@ -233,44 +269,76 @@ class EmbodiedVLMRolloutRunner:
             + 1
         )
         self._save_summary(directory, records, schedule, complete=False)
+        concurrency = int(self.cfg.distill.get("max_concurrent_episodes", 1))
+        pending = {}
+        exhausted = False
         while True:
-            if schedule is not None:
-                spec = schedule.next_spec()
-                if spec is None:
+            while not exhausted and len(pending) < concurrency:
+                if schedule is not None:
+                    spec = (
+                        shared.next_spec(next_group, wait=False)
+                        if shared is not None
+                        else schedule.next_spec(next_group)
+                    )
+                    if spec is None:
+                        exhausted = schedule.complete
+                        break
+                else:
+                    exhausted = len(records) + len(pending) >= int(
+                        self.cfg.distill.num_episodes
+                    )
+                    if not exhausted:
+                        spec = json.loads(
+                            self.dataset[next_group % len(self.dataset)].answer
+                        )
+                if exhausted:
                     break
-            else:
-                if len(records) >= int(self.cfg.distill.num_episodes):
+                group_id = next_group
+                next_group += 1
+                handle = self.agent_loop.execute_on(
+                    group_id % self.agent_loop._world_size
+                ).run_agentloop_rollout_group(
+                    [0],
+                    json.dumps(spec),
+                    1,
+                    self.output,
+                    group_id=group_id,
+                    task_name=self.cfg.agentloop.task_name,
+                )
+                pending[group_id] = (handle, spec, time.monotonic())
+                logger.info(
+                    "Admitted episode %s; active=%s/%s",
+                    group_id,
+                    len(pending),
+                    concurrency,
+                )
+            if not pending:
+                if exhausted:
                     break
-                spec = json.loads(self.dataset[next_group % len(self.dataset)].answer)
-            group_id = next_group
-            next_group += 1
-            started = time.monotonic()
-            handle = self.agent_loop.execute_on(
-                group_id % self.agent_loop._world_size
-            ).run_agentloop_rollout_group(
-                [0],
-                json.dumps(spec),
-                1,
-                self.output,
-                group_id=group_id,
-                task_name=self.cfg.agentloop.task_name,
-            )
-            while not handle.done():
+                time.sleep(0.2)
+                continue
+            while self.output.empty():
                 for resident in self.resident_handles:
                     if resident.done():
                         resident.wait()
                         raise RuntimeError(
                             "A resident rollout service exited before collection finished"
                         )
-                if time.monotonic() - started > float(
-                    self.cfg.distill.get("episode_timeout_s", 3600)
-                ):
-                    raise TimeoutError(
-                        f"Episode {group_id} exceeded the collection timeout"
-                    )
+                for group_id, (handle, _, started) in pending.items():
+                    if handle.done():
+                        handle.wait()
+                    if (
+                        time.monotonic() - started
+                        > float(self.cfg.distill.get("episode_timeout_s", 3600)) + 60
+                    ):
+                        raise TimeoutError(
+                            f"Episode {group_id} exceeded the collection timeout"
+                        )
                 time.sleep(0.1)
-            handle.wait()
             result = self.output.get()
+            group_id = result.group_id
+            handle, spec, started = pending.pop(group_id)
+            handle.wait()
             row = {
                 "group_id": group_id,
                 "spec": spec,
@@ -291,7 +359,10 @@ class EmbodiedVLMRolloutRunner:
                     or row.get("parse_errors")
                 ):
                     row["reject_reason"] = (
-                        "unsuccessful, truncated, discarded, or invalid action"
+                        "student sequence exceeds the configured length"
+                        if row.get("discard_reason")
+                        == "student_sequence_length_exceeded"
+                        else "unsuccessful, truncated, discarded, or invalid action"
                     )
                 else:
                     try:
@@ -318,13 +389,16 @@ class EmbodiedVLMRolloutRunner:
                             row["reject_reason"] = (
                                 "student sequence exceeds the configured length"
                             )
-            with manifest.open("a") as stream:
-                stream.write(json.dumps(row) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
+            if shared is not None:
+                shared.record(row, reservation=group_id)
+            else:
+                with manifest.open("a") as stream:
+                    stream.write(json.dumps(row) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if schedule is not None:
+                    schedule.record(row, reservation=group_id)
             records.append(row)
-            if schedule is not None:
-                schedule.record(row)
             self._save_summary(directory, records, schedule, complete=False)
             logger.info("Episode %s: %s", group_id, row)
         self._save_summary(directory, records, schedule, complete=True)
@@ -333,7 +407,7 @@ class EmbodiedVLMRolloutRunner:
     def _save_summary(
         directory: Path,
         records: list[dict],
-        schedule: CollectionSchedule | None,
+        schedule: CollectionSchedule | SharedCollectionSchedule | None,
         complete: bool,
     ) -> None:
         """Commit progress after each episode, including successful quota counts."""
@@ -343,6 +417,11 @@ class EmbodiedVLMRolloutRunner:
             "discarded": sum("discard_reason" in row for row in records),
             "parse_errors": sum(row.get("parse_errors", 0) for row in records),
             "truncated_episodes": sum(row.get("truncated", False) for row in records),
+            "length_rejected": sum(
+                row.get("reject_reason")
+                == "student sequence exceeds the configured length"
+                for row in records
+            ),
             "complete": complete,
         }
         counts["success_rate"] = counts["successes"] / max(counts["episodes"], 1)
@@ -352,6 +431,7 @@ class EmbodiedVLMRolloutRunner:
                 accepted_per_task=schedule.accepted,
                 attempts_per_task=schedule.attempts,
                 target_per_task=schedule.target,
+                targets_per_task=schedule.targets,
             )
         temporary = directory / "summary.json.tmp"
         temporary.write_text(json.dumps(counts, indent=2) + "\n")

@@ -37,7 +37,7 @@ from rlinf.agents.embodied import (
 from rlinf.config import validate_cfg
 from rlinf.runners.async_agent_runner import AsyncAgentRunner
 from rlinf.runners.embodied_vlm_rollout_runner import collection_service_placement
-from rlinf.scheduler import Cluster, NodePlacementStrategy
+from rlinf.scheduler import Cluster, FlexiblePlacementStrategy, NodePlacementStrategy
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.utils import output_redirector
 from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
@@ -72,8 +72,10 @@ def main(cfg) -> None:
     rollout_worker_cls = get_rollout_backend_worker(cfg)
     rollout_placement_strategy = component_placement.get_strategy("rollout")
     rollout_placements = rollout_placement_strategy.get_placement(cluster)
-    service_placement = collection_service_placement(
-        cfg.distill.get("gpu_id") if collect_only else None, rollout_placements
+    service_placement = (
+        collection_service_placement(cfg.distill.get("gpu_id"), rollout_placements)
+        if collect_only
+        else None
     )
     rollout_group = rollout_worker_cls.create_group(
         cfg, component_placement, **({"weight_reload": None} if collect_only else {})
@@ -135,11 +137,32 @@ def main(cfg) -> None:
         embodiment=str(cfg.rollout.model.get("embodiment", "libero")),
         task_id_filter=cfg.data.get("task_id_filter", None),
         specific_reset_id=cfg.data.get("specific_reset_id", None),
+        task_sources=OmegaConf.to_container(cfg.data.task_sources, resolve=True)
+        if cfg.data.get("task_sources") is not None
+        else None,
         min_size=min_dataset_size,
     )
 
     # Stateful simulator tool workers placed across rollout nodes.
     env_tool_placement = service_placement or NodePlacementStrategy(rollout_node_ranks)
+    if collect_only:
+        num_env_workers = int(cfg.tools.embodied_env.get("num_workers", 1))
+        env_gpus = cfg.distill.get("env_gpus")
+        env_tool_placement = (
+            FlexiblePlacementStrategy([[int(gpu)] for gpu in env_gpus])
+            if env_gpus is not None
+            else collection_service_placement(
+                cfg.distill.get("gpu_id"),
+                rollout_placements,
+                per_gpu=num_env_workers > 1,
+            )
+        )
+        actual_workers = len(env_tool_placement.get_placement(cluster))
+        if actual_workers != num_env_workers:
+            raise ValueError(
+                f"Expected {num_env_workers} environment workers, "
+                f"found {actual_workers} GPU placements"
+            )
     tool_workers = {
         EmbodiedEnvToolWorker.create_group(cfg).launch(
             cluster,

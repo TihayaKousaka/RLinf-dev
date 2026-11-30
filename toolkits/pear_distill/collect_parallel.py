@@ -42,11 +42,6 @@ from toolkits.pear_distill.small_pilot import (
 )
 
 
-def worker_tasks(index: int, count: int) -> list[int]:
-    """Assign every object task to exactly one persistent model replica."""
-    return list(range(index, 10, count))
-
-
 def ray_ports(base: int, index: int) -> dict[str, int]:
     """Allocate nonoverlapping fixed service ports and worker ranges."""
     port = base + 2000 * index
@@ -66,18 +61,21 @@ def ray_ports(base: int, index: int) -> dict[str, int]:
 
 
 def collection_command(args: argparse.Namespace, index: int) -> list[str]:
-    """Keep native observations/actions and apply this replica's quotas."""
+    """Use native rollouts with a shared quota and one student length limit."""
     gpu = args.gpus[index]
-    tasks = json.dumps(worker_tasks(index, len(args.gpus)), separators=(",", ":"))
+    tasks = json.dumps(args.task_ids, separators=(",", ":"))
     return native_command("collect", gpu) + [
         f"data.task_id_filter={tasks}",
         "data.specific_reset_id=null",
-        "runner.seq_length=65536",
-        "actor.model.encoder_seq_length=65536",
-        "rollout.sglang.response_budget=49152",
+        f"runner.seq_length={args.student_max_length}",
+        f"actor.model.encoder_seq_length={args.student_max_length}",
+        f"rollout.sglang.response_budget={args.student_max_length}",
         "rollout.sglang.reasoning_effort=xhigh",
         "rollout.model.reasoning_effort=xhigh",
         "actor.model.reasoning_effort=xhigh",
+        f"session_server.generate_timeout_s={args.generate_timeout_s}",
+        f"rollout.router.request_timeout_secs={args.generate_timeout_s}",
+        f"distill.episode_timeout_s={args.episode_timeout_s}",
         "algorithm.sampling_params.top_p=0.95",
         "algorithm.sampling_params.top_k=20",
         f"+session_server.port={args.port_base + 2000 * index + 20}",
@@ -85,6 +83,8 @@ def collection_command(args: argparse.Namespace, index: int) -> list[str]:
         f"distill.max_attempts_per_task={args.max_attempts_per_task}",
         f"distill.student_model={args.student.resolve()}",
         f"distill.student_max_length={args.student_max_length}",
+        f"distill.shared_schedule_dir={args.run_dir}",
+        f"distill.worker_index={index}",
         f"distill.resume={str(args.resume).lower()}",
     ]
 
@@ -100,11 +100,13 @@ def collection_plan(args: argparse.Namespace) -> dict:
         "student_max_length": args.student_max_length,
         "successes_per_task": args.successes_per_task,
         "max_attempts_per_task": args.max_attempts_per_task,
-        "workers": [worker_tasks(i, len(args.gpus)) for i in range(len(args.gpus))],
+        "scheduler": "shared-v1",
+        "task_ids": args.task_ids,
+        "workers": [args.task_ids for _ in args.gpus],
         "generation": {
             "reasoning_effort": "xhigh",
-            "response_budget": 49152,
-            "sequence_length": 65536,
+            "response_budget": args.student_max_length,
+            "sequence_length": args.student_max_length,
             "max_turns": 32,
             "top_p": 0.95,
             "top_k": 20,
@@ -114,8 +116,14 @@ def collection_plan(args: argparse.Namespace) -> dict:
 
 def snapshot(directory: Path) -> dict:
     """Read completed episode progress without Ray or simulator imports."""
-    workers, accepted = {}, dict.fromkeys(range(10), 0)
-    attempts = dict.fromkeys(range(10), 0)
+    plan = directory / "plan.json"
+    tasks = (
+        json.loads(plan.read_text()).get("task_ids", list(range(10)))
+        if plan.exists()
+        else list(range(10))
+    )
+    workers, accepted = {}, dict.fromkeys(tasks, 0)
+    attempts = dict.fromkeys(tasks, 0)
     for path in sorted(directory.glob("workers/*/episodes/summary.json")):
         row = json.loads(path.read_text())
         workers[path.parents[1].name] = row
@@ -281,7 +289,7 @@ assert x.item() == 2
         logger.info(
             "Worker %s collecting tasks %s on physical GPU %s",
             index,
-            worker_tasks(index, len(args.gpus)),
+            args.task_ids,
             gpu_id,
         )
         result = run_process(
@@ -419,7 +427,7 @@ def run_parent(args: argparse.Namespace) -> None:
                 logger.info(
                     "Accepted %s/%s; attempts %s; per-task %s",
                     progress["accepted"],
-                    10 * args.successes_per_task,
+                    len(args.task_ids) * args.successes_per_task,
                     progress["attempts"],
                     progress["accepted_per_task"],
                 )
@@ -483,6 +491,7 @@ def main() -> int:
     parser.add_argument("--ray-root", type=Path)
     parser.add_argument("--teacher", type=Path)
     parser.add_argument("--student", type=Path)
+    parser.add_argument("--task-ids", nargs="+", type=int, default=list(range(10)))
     parser.add_argument("--successes-per-task", type=int, default=50)
     parser.add_argument("--max-attempts-per-task", type=int, default=200)
     parser.add_argument("--student-max-length", type=int, default=32768)
@@ -490,6 +499,8 @@ def main() -> int:
         "--port-base", type=int, help="Ray port block; selected automatically"
     )
     parser.add_argument("--timeout-hours", type=int, default=168)
+    parser.add_argument("--generate-timeout-s", type=int, default=3600)
+    parser.add_argument("--episode-timeout-s", type=int, default=7200)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--status", action="store_true")
@@ -506,8 +517,18 @@ def main() -> int:
     for name in ("gpus", "ray_root", "teacher", "student"):
         if getattr(args, name) is None:
             parser.error(f"--{name.replace('_', '-')} is required")
-    if len(args.gpus) != 4 or len(set(args.gpus)) != 4 or min(args.gpus) < 0:
-        parser.error("Expected four distinct nonnegative physical GPU IDs")
+    if (
+        not 1 <= len(args.gpus) <= 4
+        or len(set(args.gpus)) != len(args.gpus)
+        or min(args.gpus) < 0
+    ):
+        parser.error("Expected one to four distinct nonnegative physical GPU IDs")
+    if (
+        not args.task_ids
+        or len(set(args.task_ids)) != len(args.task_ids)
+        or any(not 0 <= task < 10 for task in args.task_ids)
+    ):
+        parser.error("Expected distinct object task IDs in [0, 9]")
     args.ray_root = args.ray_root.resolve()
     if len(str(args.ray_root / "w0")) > 40:
         parser.error("Expected a Ray temp path of at most 40 characters per worker")
@@ -524,6 +545,8 @@ def main() -> int:
         parser.error(
             "Expected unprivileged port ranges below 65536 and positive timeouts"
         )
+    if not 0 < args.generate_timeout_s < args.episode_timeout_s:
+        parser.error("Expected 0 < generate timeout < episode timeout")
     if args.worker_index is not None and not 0 <= args.worker_index < len(args.gpus):
         parser.error("Invalid worker index")
     if args.port_base is None:

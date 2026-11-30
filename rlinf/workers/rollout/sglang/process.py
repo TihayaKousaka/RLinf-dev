@@ -21,6 +21,7 @@ import os
 import signal
 import threading
 import time
+from pathlib import Path
 from typing import Callable, Optional
 
 import requests
@@ -31,6 +32,26 @@ from rlinf.utils.logging import get_logger
 # How often the parent-death watchdog in the spawned server child checks
 # whether the spawning actor is still alive (seconds).
 _PARENT_WATCH_INTERVAL = 1.0
+
+
+def configure_server_cache() -> None:
+    """Isolate server JIT caches beneath the launcher's node-local cache root."""
+    root = os.environ.get("RLINF_SGLANG_CACHE_ROOT")
+    if root is None:
+        return
+    directory = Path(root) / f"server-{os.getpid()}"
+    for variable, name in (
+        ("TRITON_CACHE_DIR", "triton"),
+        ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+        ("TORCH_EXTENSIONS_DIR", "torch"),
+        ("CUDA_CACHE_PATH", "cuda"),
+        ("SGLANG_CACHE_DIR", "sglang"),
+        ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+        ("NUMBA_CACHE_DIR", "numba"),
+    ):
+        path = directory / name
+        path.mkdir(parents=True, exist_ok=True)
+        os.environ[variable] = str(path)
 
 
 def _ensure_no_proxy_for_localhost() -> None:
@@ -128,6 +149,7 @@ def _run_sglang_server(
     for key, value in (extra_env or {}).items():
         os.environ.setdefault(key, value)
 
+    configure_server_cache()
     _ensure_no_proxy_for_localhost()
     os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
 

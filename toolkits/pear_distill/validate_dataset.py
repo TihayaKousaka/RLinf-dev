@@ -32,7 +32,7 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--max-length", type=int, default=16384)
+    parser.add_argument("--max-length", type=int, default=32768)
     args = parser.parse_args()
     auditor = EncodingAuditor(args.model, args.max_length)
     rows = []

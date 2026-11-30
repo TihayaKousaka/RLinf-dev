@@ -1,0 +1,80 @@
+# Fixed PEAR teacher collection; simulator Python must use a separate RoboDojo venv.
+defaults:
+  - libero_pear_distill_collect
+  - _self_
+
+cluster:
+  component_placement:
+    actor: 0-5
+    rollout: 0-5
+    reward: 0-5
+
+runner:
+  experiment_name: pear_long_robodojo_collect
+  seq_length: 131072
+
+data:
+  task_suite_name: libero_10
+  task_id_filter: null
+  rollout_batch_size: 6
+  task_sources:
+    - embodiment: libero
+      task_suite_name: libero_10
+      task_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    - embodiment: robodojo
+      tasks: [general_pickup, align_blocks]
+      config_name: arx_x5
+      layout_set: 0
+      layout_ids: [0]
+
+agentloop:
+  max_turns: 64
+
+tools:
+  embodied_env:
+    num_workers: 2
+    max_concurrent_envs: 6
+    max_idle_envs: 2
+    robodojo:
+      python: /path/to/robodojo-venv/bin/python
+      assets_root: /path/to/robodojo-assets
+      library_path: ""
+      log_dir: ./results/pear-distill/long-robodojo/simulators
+      timeout_s: 660
+      max_episode_steps: 700
+
+rollout:
+  tensor_parallel_size: 2
+  gpu_memory_utilization: 0.85
+  max_running_requests: 4
+  cuda_graph_max_bs: 4
+  sglang:
+    response_budget: 131072
+    max_mamba_cache_size: 32
+    reasoning_effort: xhigh
+  model:
+    reasoning_effort: xhigh
+    max_new_tokens: 131072
+
+algorithm:
+  sampling_params:
+    max_new_tokens: 131072
+    top_p: 0.95
+    top_k: 20
+
+actor:
+  model:
+    encoder_seq_length: 131072
+    reasoning_effort: xhigh
+
+distill:
+  gpu_id: null
+  env_gpus: [6, 7]
+  num_episodes: 12
+  max_concurrent_episodes: 12
+  successes_per_task: 1
+  max_attempts_per_task: 20
+  student_model: /path/to/Qwen3.5-4B
+  student_max_length: 131072
+  output_dir: ./results/pear-distill/long-robodojo/episodes
+  episode_timeout_s: 7200

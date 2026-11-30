@@ -10,6 +10,8 @@
 #
 # Keep this file, requirements/install.sh, and the runtime metadata in sync.
 numpy==1.26.0
+# cuda-core imports ml-dtypes; 0.6+ requires NumPy 2.
+ml-dtypes==0.5.3
 isaacsim[all,extscache]==5.1.0
 fastapi==0.115.7
 starlette==0.45.3

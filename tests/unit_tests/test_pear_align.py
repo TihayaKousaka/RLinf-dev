@@ -518,6 +518,9 @@ def test_embodied_env_tool_worker_session_lifecycle():
     worker = EmbodiedEnvToolWorker.__new__(EmbodiedEnvToolWorker)
     worker._backend_factory = _FakeBackend
     worker._sessions = {}
+    worker._starting_sessions = {}
+    worker._idle_backends = []
+    worker._max_idle_envs = 0
     worker._semaphore = None
     worker._executor = None
 
@@ -526,7 +529,12 @@ def test_embodied_env_tool_worker_session_lifecycle():
             ToolChannelRequest(
                 session_id="s1",
                 request_type="session_start",
-                tool_args={"instruction": "pick cup"},
+                tool_args={
+                    "instruction": "pick cup",
+                    "embodiment": "libero",
+                    "task_suite_name": "libero_10",
+                    "task_id": 0,
+                },
             )
         )
         assert r0.success is True
@@ -555,7 +563,8 @@ def test_embodied_env_tool_worker_session_lifecycle():
     assert events == ["open", "step", "close"]
 
 
-def test_embodied_vlm_agent_loop_multi_turn_and_cleanup_on_discard():
+@pytest.mark.parametrize("thinking_budget", [None, 16, 0])
+def test_embodied_vlm_agent_loop_multi_turn_and_cleanup_on_discard(thinking_budget):
     from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
     from rlinf.agents.tool_call.schema import ToolChannelResponse
     from rlinf.workers.agent.agent_loop import GroupDiscarded
@@ -590,12 +599,20 @@ def test_embodied_vlm_agent_loop_multi_turn_and_cleanup_on_discard():
 
     def _make_worker(gen_responses):
         worker = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+        from omegaconf import OmegaConf
+
+        worker.cfg = OmegaConf.create({"runner": {"seq_length": 131072}, "distill": {}})
+        worker._embodiment = "libero"
+        worker._env_worker_count = 1
         worker.tokenizer = _FakeTokenizer()
         worker._processor = _FakeProcessor()
         worker._schema = LIBERO_SCHEMA
         worker._cameras = cameras_for_schema(LIBERO_SCHEMA)
         worker._template_kwargs = chat_template_kwargs("xhigh")
         worker._response_budget = 100
+        worker._max_thinking_tokens = thinking_budget
+        worker._action_token_reserve = 8
+        worker._student_model = None
         worker._max_turns = 8
         worker._tokens_per_image_estimate = 2
         worker.log_warning = lambda msg: None
@@ -603,8 +620,8 @@ def test_embodied_vlm_agent_loop_multi_turn_and_cleanup_on_discard():
         env_calls: list[str] = []
         gen_iter = iter(gen_responses)
 
-        async def fake_call_env(env_sid, req_type, tool_args=None):
-            del env_sid, tool_args
+        async def fake_call_env(env_sid, req_type, tool_args=None, *, env_rank=None):
+            del env_sid, tool_args, env_rank
             env_calls.append(req_type)
             if req_type == "session_start":
                 return ToolChannelResponse(
@@ -653,7 +670,15 @@ def test_embodied_vlm_agent_loop_multi_turn_and_cleanup_on_discard():
 
         class _FakeSessionClient:
             async def generate_multimodal(self, *args, **kwargs):
-                del args, kwargs
+                assert args == (1, "sid0")
+                params = kwargs["sampling_params"]
+                if thinking_budget is None:
+                    assert "require_reasoning" not in kwargs
+                    assert "max_thinking_tokens" not in kwargs
+                else:
+                    assert kwargs["require_reasoning"] is True
+                    assert kwargs["max_thinking_tokens"] == thinking_budget
+                    assert params["max_new_tokens"] == thinking_budget + 4 + 8
                 nxt = next(gen_iter)
                 if isinstance(nxt, BaseException):
                     raise nxt
@@ -855,3 +880,249 @@ def test_incremental_delta_strips_eos_when_template_rewrites_history():
     )
     assert full == "<|im_end|>\n<|im_start|>user\nnext"
     assert without_eos == "\n<|im_start|>user\nnext"
+
+
+def test_embodied_env_pool_reuses_scene_and_close_waits_for_startup():
+    import threading
+
+    from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+    from rlinf.agents.tool_call.schema import ToolChannelRequest
+
+    opening, release = threading.Event(), threading.Event()
+    events = []
+
+    class Backend:
+        def __init__(self, spec):
+            self.spec = spec
+
+        def open(self):
+            events.append("open")
+            opening.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("Expected the test to release simulator startup")
+            return {"instruction": "task"}
+
+        def reset(self, spec):
+            self.spec = spec
+            events.append("reset")
+            return {"instruction": "task"}
+
+        def close(self):
+            events.append("close")
+
+    worker = EmbodiedEnvToolWorker.__new__(EmbodiedEnvToolWorker)
+    worker._backend_factory = Backend
+    worker._sessions = {}
+    worker._starting_sessions = {}
+    worker._idle_backends = []
+    worker._max_idle_envs = 1
+    worker._semaphore = None
+    worker._executor = None
+    spec = {"embodiment": "libero", "task_suite_name": "libero_10", "task_id": 0}
+
+    async def run():
+        start = asyncio.create_task(
+            worker.handle_request(
+                ToolChannelRequest(
+                    session_id="first", request_type="session_start", tool_args=spec
+                )
+            )
+        )
+        assert await asyncio.to_thread(opening.wait, 5)
+        end = asyncio.create_task(
+            worker.handle_request(
+                ToolChannelRequest(session_id="first", request_type="session_end")
+            )
+        )
+        await asyncio.sleep(0)
+        assert not end.done()
+        release.set()
+        assert (await start).success
+        assert (await end).result == {"closed": True}
+        assert not worker._sessions
+        assert not worker._starting_sessions
+        assert len(worker._idle_backends) == 1
+        assert (
+            await worker.handle_request(
+                ToolChannelRequest(
+                    session_id="second",
+                    request_type="session_start",
+                    tool_args={**spec, "trial_id": 1},
+                )
+            )
+        ).success
+        worker._max_idle_envs = 0
+        await worker.handle_request(
+            ToolChannelRequest(session_id="second", request_type="session_end")
+        )
+
+    asyncio.run(run())
+    assert events == ["open", "reset", "close"]
+
+
+def test_embodied_env_shutdown_drains_startup_before_closing_scene():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+    from rlinf.agents.tool_call.schema import ToolChannelRequest
+
+    opening, release = threading.Event(), threading.Event()
+    events = []
+
+    class Backend:
+        def __init__(self, spec):
+            pass
+
+        def open(self):
+            opening.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("Expected the test to release simulator startup")
+            events.append("opened")
+            return {}
+
+        def close(self):
+            events.append("closed")
+
+    worker = EmbodiedEnvToolWorker.__new__(EmbodiedEnvToolWorker)
+    worker._backend_factory = Backend
+    worker._sessions = {}
+    worker._starting_sessions = {}
+    worker._idle_backends = []
+    worker._max_idle_envs = 0
+    worker._request_processor_task = None
+    worker._inflight_tasks = set()
+    worker._executor = ThreadPoolExecutor(max_workers=1)
+
+    async def run():
+        worker._semaphore = asyncio.Semaphore(1)
+        start = asyncio.create_task(
+            worker.handle_request(
+                ToolChannelRequest(
+                    session_id="starting",
+                    request_type="session_start",
+                    tool_args={"task_suite_name": "libero_10", "task_id": 0},
+                )
+            )
+        )
+        worker._inflight_tasks.add(start)
+        assert await asyncio.to_thread(opening.wait, 5)
+        stop = asyncio.create_task(worker.stop_server())
+        await asyncio.sleep(0)
+        assert not stop.done()
+        assert not events
+        release.set()
+        await stop
+        assert start.cancelled()
+        assert not worker._sessions and not worker._starting_sessions
+        assert worker._executor is None
+        await asyncio.wait_for(worker._semaphore.acquire(), timeout=1)
+        await worker.stop_server()
+
+    asyncio.run(run())
+    assert events == ["opened", "closed"]
+
+
+@pytest.mark.parametrize("do_sample", [False, True])
+@pytest.mark.parametrize("presence_penalty", [None, 0.0, 1.5])
+def test_pear_sampling_forwards_presence_penalty(do_sample, presence_penalty):
+    pytest.importorskip("sglang")
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+    cfg = OmegaConf.create(
+        {
+            "do_sample": do_sample,
+            "temperature": 1.0,
+            "top_k": 20,
+            "top_p": 0.95,
+            "repetition_penalty": 1.0,
+            "max_new_tokens": 128,
+        }
+    )
+    if presence_penalty is not None:
+        cfg.presence_penalty = presence_penalty
+    actual = SGLangWorker.get_sampling_param_from_config(cfg)
+    if presence_penalty is None:
+        assert "presence_penalty" not in actual
+    else:
+        assert actual["presence_penalty"] == presence_penalty
+    assert actual["temperature"] == (1.0 if do_sample else 0)
+
+
+@pytest.mark.parametrize("remaining", [100, 30, 12, 7, 1])
+def test_pear_thinking_reserves_action_within_episode_budget(remaining):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
+
+    tokenizer = Tokenizer(
+        models.WordLevel({"[UNK]": 0, "</think>": 1}, unk_token="[UNK]")
+    )
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    worker = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+    worker.tokenizer = PreTrainedTokenizerFast(tokenizer_object=tokenizer)
+    worker._max_thinking_tokens = 16
+    worker._action_token_reserve = 8
+    options = worker._turn_generation_options(remaining)
+    budget = options["max_thinking_tokens"]
+    assert budget == min(16, max(0, remaining - 9))
+    assert options["sampling_params"]["max_new_tokens"] == min(remaining, budget + 9)
+    assert options["require_reasoning"] is True
+
+
+@pytest.mark.parametrize("thinking_budget", [0, 3])
+def test_pear_native_thinking_budget_closes_then_allows_action(thinking_budget):
+    pytest.importorskip("sglang.srt.constrained.reasoner_grammar_backend")
+    from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarBackend
+    from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+    from sglang.srt.parser.reasoning_parser import ReasoningParser
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    if not hasattr(ReasonerGrammarBackend, "init_strict_reasoning_grammar"):
+        pytest.skip("Installed SGLang does not support native strict thinking")
+
+    tokens = [
+        "[UNK]",
+        "a",
+        "</think>",
+        "<think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "{",
+    ]
+    tokenizer = Tokenizer(
+        models.WordLevel(
+            {token: i for i, token in enumerate(tokens)}, unk_token="[UNK]"
+        )
+    )
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, unk_token="[UNK]", eos_token="<|im_end|>"
+    )
+    backend = ReasonerGrammarBackend(
+        grammar_backend=XGrammarGrammarBackend(tokenizer, len(tokenizer)),
+        reasoning_parser=ReasoningParser(model_type="qwen3"),
+        tokenizer=tokenizer,
+        enable_strict_thinking=True,
+    )
+    grammar = backend.init_strict_reasoning_grammar(True)
+    grammar.max_think_tokens = thinking_budget
+    for _ in range(thinking_budget):
+        grammar.accept_token(tokenizer.encode("a", add_special_tokens=False)[0])
+    end = tokenizer.encode("</think>", add_special_tokens=False)[0]
+    mask = grammar.allocate_vocab_mask(len(tokenizer), 1, "cpu")
+    grammar.fill_vocab_mask(mask, 0)
+    assert torch.count_nonzero(mask).item() == 1
+    assert int(mask[0, end // 32]) & (1 << (end % 32))
+    grammar.accept_token(end)
+    mask = grammar.allocate_vocab_mask(len(tokenizer), 1, "cpu")
+    grammar.fill_vocab_mask(mask, 0)
+    answer = tokenizer.encode("{", add_special_tokens=False)[0]
+    assert int(mask[0, answer // 32]) & (1 << (answer % 32))
+    grammar.accept_token(answer)
+    assert grammar.tokens_after_end == 1
+    assert backend.init_strict_reasoning_grammar(True).tokens_in_think == 0

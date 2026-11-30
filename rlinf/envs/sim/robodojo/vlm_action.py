@@ -14,8 +14,7 @@
 
 """RoboDojo dual-arm JSON action schema for a VLM policy.
 
-Execution belongs to Isaac Sim and cuRobo. This module validates the shared
-JSON contract before that executor is attached.
+Task enumeration and validation do not import the optional simulator stack.
 """
 
 from __future__ import annotations
@@ -30,17 +29,48 @@ from rlinf.models.embodiment.qwen_vlm.protocol import (
 SCHEMA = ROBODOJO_SCHEMA
 
 
+def build_task_specs(
+    tasks: list[str],
+    layout_ids: list[int],
+    *,
+    config_name: str = "arx_x5",
+    layout_set: int = 0,
+) -> list[dict[str, Any]]:
+    """Describe saved RoboDojo layouts without importing the simulator."""
+    if (
+        not tasks
+        or not layout_ids
+        or layout_set != 0
+        or any(int(i) < 0 for i in layout_ids)
+    ):
+        raise ValueError(
+            "Expected task names, nonnegative layout IDs, and saved layout set 0"
+        )
+    return [
+        {
+            "embodiment": "robodojo",
+            "task_suite_name": "robodojo",
+            "task_id": task,
+            "task_name": task,
+            "config_name": config_name,
+            "layout_set": layout_set,
+            "layout_id": int(layout_id),
+            "trial_id": f"{layout_set}:{layout_id}",
+            "reset_state_id": f"{task}:{layout_set}:{layout_id}",
+            "instruction": "",
+        }
+        for task in tasks
+        for layout_id in layout_ids
+    ]
+
+
 def validate_action(action: dict[str, Any]) -> dict[str, Any]:
     """Validate one dual-arm relative action and return it unchanged."""
     check_action(action, SCHEMA)
     return action
 
 
-def execute_action(action: dict[str, Any]) -> None:
-    """Execute a validated action through the Isaac/cuRobo controller."""
+def execute_action(action: dict[str, Any], controller: Any) -> str:
+    """Execute relative dual-arm changes through the scene's native controller."""
     validate_action(action)
-    raise NotImplementedError(
-        "RoboDojo VLM execution requires the Isaac Sim scene and cuRobo "
-        "waypoint controller. The JSON schema is validated, but the simulator "
-        "bridge is not part of the LIBERO MVP."
-    )
+    return controller.move(action)

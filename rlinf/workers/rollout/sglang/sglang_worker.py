@@ -213,6 +213,8 @@ class SGLangWorker(Worker):
                 "repetition_penalty": cfg_sampling_params.repetition_penalty,
                 "max_new_tokens": cfg_sampling_params.max_new_tokens,
             }
+        if "presence_penalty" in cfg_sampling_params:
+            sampling_params["presence_penalty"] = cfg_sampling_params.presence_penalty
         return sampling_params
 
     def _build_server_args(self) -> dict:
@@ -247,6 +249,27 @@ class SGLangWorker(Worker):
                 "enable_deterministic_inference", False
             ),
         }
+        strict_thinking = self._cfg_rollout.sglang.get("enable_strict_thinking", False)
+        if strict_thinking:
+            required = {"enable_strict_thinking", "reasoning_parser", "grammar_backend"}
+            missing = required - _SERVER_ARGS_FIELDS
+            if missing:
+                raise ValueError(
+                    "Thinking budgets require SGLang strict-thinking support; "
+                    f"installed ServerArgs is missing {sorted(missing)}"
+                )
+            if not self._cfg_rollout.detokenize or not self._cfg_rollout.sglang.get(
+                "reasoning_parser"
+            ):
+                raise ValueError(
+                    "Strict thinking requires rollout.detokenize=true and "
+                    "rollout.sglang.reasoning_parser"
+                )
+            version_dependent_args["enable_strict_thinking"] = True
+        for name in ("reasoning_parser", "grammar_backend"):
+            value = self._cfg_rollout.sglang.get(name)
+            if value is not None:
+                version_dependent_args[name] = value
         sampling_backend = self._cfg_rollout.sglang.get("sampling_backend", None)
         if sampling_backend is not None:
             version_dependent_args["sampling_backend"] = sampling_backend

@@ -105,6 +105,40 @@ def build_libero_task_specs(
     return specs
 
 
+def build_embodied_task_specs(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enumerate mixed sources with namespaced quota identities and reset metadata."""
+    specs = []
+    for source in sources:
+        embodiment = str(source["embodiment"])
+        if embodiment == "libero":
+            items = build_libero_task_specs(
+                str(source["task_suite_name"]),
+                task_id_filter=source.get("task_ids"),
+                specific_reset_id=source.get("reset_id"),
+            )
+        elif embodiment == "robodojo":
+            from rlinf.envs.sim.robodojo.vlm_action import build_task_specs
+
+            items = build_task_specs(
+                source["tasks"],
+                source["layout_ids"],
+                config_name=str(source.get("config_name", "arx_x5")),
+                layout_set=int(source.get("layout_set", 0)),
+            )
+        else:
+            raise ValueError(f"Expected libero or robodojo, found {embodiment!r}")
+        for spec in items:
+            spec["collection_task_key"] = (
+                f"{embodiment}/{spec['task_suite_name']}/{spec['task_id']}"
+            )
+            if source.get("success_target") is not None:
+                spec["success_target"] = int(source["success_target"])
+            specs.append(spec)
+    if not specs:
+        raise ValueError("Expected at least one mixed-source task/reset")
+    return specs
+
+
 class EmbodiedTaskDataset(Dataset):
     """PyTorch Dataset of embodied episode specifications for RolloutBuffer.
 
@@ -122,9 +156,14 @@ class EmbodiedTaskDataset(Dataset):
         task_id_filter: Optional[list[int]] = None,
         specific_reset_id: Optional[int] = None,
         specs: Optional[list[dict[str, Any]]] = None,
+        task_sources: Optional[list[dict[str, Any]]] = None,
         min_size: int = 1,
     ) -> None:
-        if specs is not None:
+        if specs is not None and task_sources is not None:
+            raise ValueError("Expected either explicit specs or task_sources, not both")
+        if task_sources is not None:
+            base_specs = build_embodied_task_specs(task_sources)
+        elif specs is not None:
             if not specs:
                 raise ValueError("specs must be non-empty when provided explicitly")
             base_specs = [dict(spec) for spec in specs]

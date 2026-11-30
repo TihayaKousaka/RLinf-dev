@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import importlib.util
 import inspect
 import math
 import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -2154,3 +2156,54 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("failure", ["read_timeout", "disconnect"])
+def test_http_post_does_not_replay_a_started_request(failure):
+    import aiohttp
+    from aiohttp import web
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    async def exercise():
+        received, release = [], asyncio.Event()
+
+        async def generate(request):
+            body = await request.json()
+            received.append(body["rid"])
+            if len(received) > 1:
+                return web.json_response({"error": "duplicate request ID"}, status=400)
+            if failure == "disconnect":
+                request.transport.close()
+            else:
+                await release.wait()
+            return web.json_response({"text": "done"})
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            port = sock.getsockname()[1]
+            await web.SockSite(runner, sock).start()
+            try:
+                async with InferenceHTTPClient(f"http://127.0.0.1:{port}") as client:
+                    # Above five seconds aiohttp rounds only the total deadline,
+                    # so the read timeout fires before it, as in long generations.
+                    error = (
+                        aiohttp.ServerTimeoutError
+                        if failure == "read_timeout"
+                        else aiohttp.ServerDisconnectedError
+                    )
+                    with pytest.raises(error):
+                        await client.async_post(
+                            "/generate", {"rid": "one-sample"}, timeout_s=5.01
+                        )
+                assert received == ["one-sample"]
+            finally:
+                release.set()
+                await runner.cleanup()
+
+    asyncio.run(exercise())

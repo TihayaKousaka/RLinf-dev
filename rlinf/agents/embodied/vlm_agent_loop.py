@@ -25,6 +25,7 @@ from omegaconf import DictConfig
 
 from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
+from rlinf.data.embodied_distillation import NativeSequenceBudget
 from rlinf.models.embodiment.qwen_vlm.conversation import (
     render_incremental_user_delta,
 )
@@ -97,11 +98,59 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 cfg.algorithm.sampling_params.get("max_new_tokens", 160_000),
             )
         )
+        self._max_thinking_tokens = agentloop_cfg.get("max_thinking_tokens")
+        self._action_token_reserve = int(
+            agentloop_cfg.get("action_token_reserve", 1024)
+        )
+        if self._max_thinking_tokens is not None:
+            if (
+                type(self._max_thinking_tokens) is not int
+                or self._max_thinking_tokens < 0
+                or self._action_token_reserve < 1
+            ):
+                raise ValueError(
+                    "Expected max_thinking_tokens >= 0 and action_token_reserve > 0, "
+                    f"got {self._max_thinking_tokens!r}, {self._action_token_reserve}"
+                )
+            if (
+                not sglang_cfg.get("enable_strict_thinking", False)
+                or not sglang_cfg.get("reasoning_parser")
+                or not cfg.rollout.get("detokenize", False)
+            ):
+                raise ValueError(
+                    "Thinking budgets require rollout.detokenize=true, "
+                    "rollout.sglang.enable_strict_thinking=true and a reasoning_parser"
+                )
         self._max_turns = int(agentloop_cfg.get("max_turns", 64))
+        self._env_worker_count = int(cfg.tools.embodied_env.get("num_workers", 1))
         self._tokens_per_image_estimate = int(
             agentloop_cfg.get("tokens_per_image_estimate", 256)
         )
         self._processor: Any = None
+        distill = cfg.get("distill", {})
+        self._student_model = distill.get("student_model")
+        self._student_max_length = int(distill.get("student_max_length", 32768))
+        self._student_processor: Any = None
+
+    def _turn_generation_options(self, remaining_budget: int) -> dict[str, Any]:
+        """Reserve action tokens and close thinking within the same generation."""
+        sampling_params = {"max_new_tokens": remaining_budget}
+        if self._max_thinking_tokens is None:
+            return {"sampling_params": sampling_params}
+        end_tokens = len(self.tokenizer.encode("</think>", add_special_tokens=False))
+        thinking_budget = min(
+            self._max_thinking_tokens,
+            max(0, remaining_budget - end_tokens - self._action_token_reserve),
+        )
+        sampling_params["max_new_tokens"] = min(
+            remaining_budget,
+            thinking_budget + end_tokens + self._action_token_reserve,
+        )
+        return {
+            "sampling_params": sampling_params,
+            "require_reasoning": True,
+            "max_thinking_tokens": thinking_budget,
+        }
 
     def _processor_or_load(self) -> Any:
         if self._processor is None:
@@ -113,6 +162,19 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             )
         return self._processor
 
+    def _new_sequence_budget(self) -> NativeSequenceBudget | None:
+        if self._student_model is None:
+            return None
+        if self._student_processor is None:
+            from transformers import AutoProcessor
+
+            self._student_processor = AutoProcessor.from_pretrained(
+                str(self._student_model), local_files_only=True
+            )
+        return NativeSequenceBudget(
+            self._student_processor, self._student_max_length, self._template_kwargs
+        )
+
     def _env_tool_channel(self):
         worker_name = self.tool_name_map[EmbodiedEnvToolWorker.TOOL_NAME]
         return self.tool_channel_info_map[worker_name].input_channel
@@ -122,8 +184,11 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         env_session_id: str,
         request_type: str,
         tool_args: Optional[dict[str, Any]] = None,
+        *,
+        env_rank: Optional[int] = None,
     ) -> ToolChannelResponse:
         input_channel = self._env_tool_channel()
+        routing = {"key": env_rank} if env_rank is not None else {}
         await input_channel.put(
             ToolChannelRequest(
                 session_id=env_session_id,
@@ -134,6 +199,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 tool_args=tool_args,
             ),
             async_op=True,
+            **routing,
         ).async_wait()
         return await self.tool_worker_output_channel.get(
             env_session_id, async_op=True
@@ -151,15 +217,19 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         state: dict[str, dict[str, float]],
         image_data: list[str],
         last_output_ended_with_eos: bool,
+        schema: dict[str, tuple[str, ...]] | None = None,
     ) -> str:
         processor = self._processor_or_load()
+        schema = self._schema if schema is None else schema
         user_msg = {
             "role": "user",
-            "content": build_user_content(state, image_data, self._cameras),
+            "content": build_user_content(
+                state, image_data, cameras_for_schema(schema)
+            ),
         }
         if turn_index == 0:
             messages = [
-                {"role": "system", "content": system_prompt(instruction, self._schema)},
+                {"role": "system", "content": system_prompt(instruction, schema)},
                 user_msg,
             ]
             return processor.apply_chat_template(
@@ -183,27 +253,59 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     async def run_session_trajectory(
         self, binding: SessionBinding, input_ids: list[int], answer: str
     ) -> tuple[Optional[MultiAgentLoopOutput], dict[str, Any], float]:
+        """Bound one episode's lifetime without aborting other collection groups."""
+        timeout = self.cfg.get("distill", {}).get("episode_timeout_s")
+        try:
+            return await asyncio.wait_for(
+                self._run_episode(binding, input_ids, answer),
+                timeout=float(timeout) if timeout is not None else None,
+            )
+        except asyncio.TimeoutError as exc:
+            raise GroupDiscarded("embodied_episode_timeout") from exc
+
+    async def _run_episode(
+        self, binding: SessionBinding, input_ids: list[int], answer: str
+    ) -> tuple[Optional[MultiAgentLoopOutput], dict[str, Any], float]:
         """Run one embodied VLM episode against SessionServer & EmbodiedEnvToolWorker."""
         del input_ids
         assert self.session_server_client is not None, (
             "EmbodiedVLMAgentLoopWorker requires an active session_server_client"
         )
         spec = json.loads(answer) if isinstance(answer, str) else dict(answer)
+        embodiment = str(spec.get("embodiment", self._embodiment))
+        if embodiment not in ("libero", "robodojo"):
+            raise GroupDiscarded(f"unsupported_embodiment: {embodiment}")
+        schema = ROBODOJO_SCHEMA if embodiment == "robodojo" else LIBERO_SCHEMA
         env_session_id = f"{binding.session_id}-{uuid4().hex[:8]}"
+        env_rank = (
+            binding.group_id % self._env_worker_count
+            if self._env_worker_count > 1
+            else None
+        )
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
 
+        budget = self._new_sequence_budget()
+        teacher_budget = (
+            NativeSequenceBudget(
+                self._processor_or_load(),
+                int(self.cfg.runner.seq_length),
+                self._template_kwargs,
+            )
+            if budget is not None
+            else None
+        )
         env_started = False
         kept_lens: dict[int, int] = {}
         is_end: dict[int, bool] = {}
         reward = 0.0
 
         try:
+            env_started = True
             start_resp = await self._call_env_tool(
-                env_session_id, "session_start", spec
+                env_session_id, "session_start", spec, env_rank=env_rank
             )
             if not start_resp.success:
                 raise GroupDiscarded(f"env_session_start_failed: {start_resp.result}")
-            env_started = True
 
             obs = start_resp.result
             instruction = str(obs.get("instruction") or spec.get("instruction", ""))
@@ -221,8 +323,29 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     state=state,
                     image_data=image_data,
                     last_output_ended_with_eos=last_ended_with_eos,
+                    schema=schema,
                 )
-                if turn_index > 0:
+                if budget is not None:
+                    remaining_budget = budget.add_observation(
+                        system_prompt(instruction, schema),
+                        build_user_content(
+                            state, image_data, cameras_for_schema(schema)
+                        ),
+                        image_data,
+                    )
+                    teacher_remaining = teacher_budget.add_observation(
+                        system_prompt(instruction, schema),
+                        build_user_content(
+                            state, image_data, cameras_for_schema(schema)
+                        ),
+                        image_data,
+                    )
+                    if teacher_remaining <= 0:
+                        raise GroupDiscarded("teacher_sequence_length_exceeded")
+                    remaining_budget = min(remaining_budget, teacher_remaining)
+                    if remaining_budget <= 0:
+                        raise GroupDiscarded("student_sequence_length_exceeded")
+                elif turn_index > 0:
                     obs_tokens = self._estimate_obs_tokens(delta_text, len(image_data))
                     if obs_tokens >= remaining_budget:
                         break
@@ -237,7 +360,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         binding.session_id,
                         text=delta_text,
                         image_data=image_data,
-                        sampling_params={"max_new_tokens": remaining_budget},
+                        **self._turn_generation_options(remaining_budget),
                     )
                 except SessionDiscardedError as exc:
                     raise GroupDiscarded(exc.reason) from exc
@@ -251,13 +374,22 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     eos_id is not None and bool(output_ids) and output_ids[-1] == eos_id
                 )
 
-                if remaining_budget <= 0 or finish_reason.get("type") == "length":
+                if budget is not None:
+                    fits = budget.add_response(output_text)
+                    teacher_fits = teacher_budget.add_response(
+                        output_text, output_ids=output_ids
+                    )
+                    if not teacher_fits:
+                        raise GroupDiscarded("teacher_sequence_length_exceeded")
+                    if not fits or finish_reason.get("type") == "length":
+                        raise GroupDiscarded("student_sequence_length_exceeded")
+                elif remaining_budget <= 0 or finish_reason.get("type") == "length":
                     is_end[turn_index] = False
                     reward = 0.0
                     break
 
                 try:
-                    action = parse_action(output_text, self._schema)
+                    action = parse_action(output_text, schema)
                 except InvalidAction:
                     is_end[turn_index] = True
                     reward = 0.0
@@ -267,6 +399,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     env_session_id,
                     "execute",
                     {"action": action},
+                    env_rank=env_rank,
                 )
                 if not step_resp.success:
                     raise GroupDiscarded(f"env_step_failed: {step_resp.result}")
@@ -284,7 +417,9 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 try:
                     await asyncio.wait_for(
                         asyncio.shield(
-                            self._call_env_tool(env_session_id, "session_end")
+                            self._call_env_tool(
+                                env_session_id, "session_end", env_rank=env_rank
+                            )
                         ),
                         timeout=30.0,
                     )

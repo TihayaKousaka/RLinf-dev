@@ -904,8 +904,10 @@ class TestSessionServerClientRetry:
             self._failures = failures
             self._error = error
             self._response = response
+            self.bodies = []
 
         async def async_post(self, path, body, timeout_s=None):
+            self.bodies.append(body)
             self.calls += 1
             if self.calls <= self._failures:
                 raise self._error
@@ -919,6 +921,35 @@ class TestSessionServerClientRetry:
         # The pool of real clients is unused: every call goes to the stub.
         transport._clients[0] = stub
         return transport
+
+    @pytest.mark.parametrize("thinking_budget", [None, 16, 0])
+    def test_multimodal_reasoning_options_forwarded(self, thinking_budget):
+        stub = self._StubClient(failures=0, error=None, response={"output_ids": [1]})
+        transport = self._transport(stub)
+        options = {}
+        if thinking_budget is not None:
+            options = {
+                "require_reasoning": True,
+                "max_thinking_tokens": thinking_budget,
+            }
+        asyncio.run(
+            transport.generate_multimodal(
+                1,
+                "sid",
+                text="<think>\n",
+                image_data=["image"],
+                sampling_params={"presence_penalty": 1.5},
+                **options,
+            )
+        )
+        assert stub.bodies == [
+            {
+                "text": "<think>\n",
+                "image_data": ["image"],
+                "sampling_params": {"presence_penalty": 1.5},
+                **options,
+            }
+        ]
 
     @pytest.mark.parametrize(
         "error",
@@ -2939,7 +2970,8 @@ class TestMultimodalStreamingSession:
         worker._payload_writer = _CaptureWriter()
         return worker, emitted_parts
 
-    def test_streaming_session_opens_chains_and_closes(self):
+    @pytest.mark.parametrize("thinking_budget", [None, 16, 0])
+    def test_streaming_session_opens_chains_and_closes(self, thinking_budget):
         """Multimodal turns open a non-streaming SGLang session once, chain
         turn 2+ via session_params.rid with unique per-turn rids, record
         prompt_tokens and top-K logprobs, and close the engine session when
@@ -2993,13 +3025,20 @@ class TestMultimodalStreamingSession:
                 }
             )
             sid = json.loads(created.body)["session_id"]
+            options = {}
+            if thinking_budget is not None:
+                options = {
+                    "require_reasoning": True,
+                    "max_thinking_tokens": thinking_budget,
+                    "sampling_params": {"presence_penalty": 1.5},
+                }
             resp1 = await worker._generate(
                 sid,
-                {"text": "SYS+U0", "image_data": ["img0a", "img0b"]},
+                {"text": "SYS+U0", "image_data": ["img0a", "img0b"], **options},
             )
             resp2 = await worker._generate(
                 sid,
-                {"text": "+U1", "image_data": ["img1a", "img1b"]},
+                {"text": "+U1", "image_data": ["img1a", "img1b"], **options},
             )
             await worker._close_session(
                 sid, {"kept_lens": {0: 2, 1: 2}, "is_end": {1: True}}
@@ -3017,6 +3056,14 @@ class TestMultimodalStreamingSession:
         assert "streaming" not in open_calls[0][1]
         assert open_calls[0][2]["X-SMG-Routing-Key"] == "7"
         assert len(gen_calls) == 2
+        for _, body, _ in gen_calls:
+            if thinking_budget is None:
+                assert "require_reasoning" not in body
+                assert "max_thinking_tokens" not in body
+            else:
+                assert body["require_reasoning"] is True
+                assert body["max_thinking_tokens"] == thinking_budget
+                assert body["sampling_params"]["presence_penalty"] == 1.5
         assert gen_calls[0][1]["text"] == "SYS+U0"
         assert gen_calls[0][1]["image_data"] == ["img0a", "img0b"]
         assert gen_calls[1][1]["text"] == "+U1"

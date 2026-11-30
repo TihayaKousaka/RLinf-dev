@@ -424,7 +424,8 @@ class InferenceHTTPClient:
         """POST ``body`` with custom headers and a total timeout.
 
         Errors propagate: ``HTTPStatusError`` on an HTTP status of 400 or
-        above, with status and body text.
+        above, with status and body text. Only connection-establishment failures
+        are retried; a timeout or disconnect may follow a committed request.
 
         Args:
             path: Path appended to the base URL.
@@ -465,11 +466,8 @@ class InferenceHTTPClient:
                     if not body_bytes:
                         return {}
                     return json.loads(body_bytes)
-            except aiohttp.ClientConnectionError as exc:
-                # The body never left the client, so the server did not start
-                # the call. Drop the pooled socket and try once more. A reset
-                # after the response headers arrive is not retried: a weight
-                # sync may already be running.
+            except aiohttp.ClientConnectorError as exc:
+                # Connection establishment failed before the POST could be sent.
                 last_error = exc
                 await self.aclose()
                 if attempt == 1:

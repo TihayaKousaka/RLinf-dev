@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -102,11 +103,12 @@ class LiberoEpisodeBackend:
         task = suite.get_task(task_id)
         bddl_path = os.path.join(bddl_root, task.problem_folder, task.bddl_file)
 
-        self._env = OffScreenRenderEnv(
-            bddl_file_name=bddl_path,
-            camera_heights=self._camera_height,
-            camera_widths=self._camera_width,
-        )
+        if self._env is None:
+            self._env = OffScreenRenderEnv(
+                bddl_file_name=bddl_path,
+                camera_heights=self._camera_height,
+                camera_widths=self._camera_width,
+            )
         self._env.seed(self._seed)
         self._env.reset()
         init_states = suite.get_task_init_states(task_id)
@@ -137,6 +139,16 @@ class LiberoEpisodeBackend:
             "done": False,
             "reward": 0.0,
         }
+
+    def reset(self, spec: dict[str, Any]) -> dict[str, Any]:
+        """Reset a reused task scene to the requested initial state."""
+        if (spec["task_suite_name"], spec["task_id"]) != (
+            self._spec["task_suite_name"],
+            self._spec["task_id"],
+        ):
+            raise ValueError("Expected a reused LIBERO scene to retain its task")
+        self._spec = dict(spec)
+        return self.open()
 
     def step(self, action: Optional[dict[str, dict[str, float]]]) -> dict[str, Any]:
         """Execute one macro action via ``vlm_controller.execute_action``."""
@@ -203,6 +215,8 @@ class _ActiveEnvSession:
     """One live simulator session and the lock serializing its thread calls."""
 
     backend: Any
+    pool_key: str = ""
+    healthy: bool = True
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -237,9 +251,16 @@ class EmbodiedEnvToolWorker(ToolWorker):
         self._num_steps_wait = embodied_cfg.get("num_steps_wait", None)
         self._seed = int(embodied_cfg.get("seed", cfg.get("seed", 0)))
         self._max_concurrent_envs = int(embodied_cfg.get("max_concurrent_envs", 32))
+        self._env_worker_count = int(embodied_cfg.get("num_workers", 1))
         self._backend_factory = backend_factory
+        self._robodojo = embodied_cfg.get("robodojo", {})
+        self._max_idle_envs = int(embodied_cfg.get("max_idle_envs", 0))
+        if self._max_idle_envs < 0:
+            raise ValueError("Expected nonnegative max_idle_envs")
+        self._idle_backends: list[tuple[str, Any]] = []
 
         self._sessions: dict[str, _ActiveEnvSession] = {}
+        self._starting_sessions: dict[str, asyncio.Event] = {}
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._executor: Optional[ThreadPoolExecutor] = None
         self._request_processor_task: Optional[asyncio.Task] = None
@@ -248,6 +269,13 @@ class EmbodiedEnvToolWorker(ToolWorker):
     def init_worker(self, input_channel: Channel, output_channel: Channel) -> None:
         self.input_channel = input_channel
         self.output_channel = output_channel
+        if len(self._local_hardware_ranks) == 1:
+            os.environ["MUJOCO_EGL_DEVICE_ID"] = str(self._local_hardware_ranks[0])
+        self.log_info(
+            f"Simulator shard {self._rank}/{self._world_size}: "
+            f"GPUs={self._local_hardware_ranks}, "
+            f"max_concurrent_envs={self._max_concurrent_envs}"
+        )
 
     def start_server(self) -> None:
         loop = asyncio.get_running_loop()
@@ -258,25 +286,27 @@ class EmbodiedEnvToolWorker(ToolWorker):
         )
         self._request_processor_task = loop.create_task(self._process_requests())
 
-    def stop_server(self) -> None:
-        if (
-            self._request_processor_task is not None
-            and not self._request_processor_task.done()
-        ):
-            self._request_processor_task.cancel()
-        for task in list(self._inflight_tasks):
-            if not task.done():
-                task.cancel()
-        for session_id in list(self._sessions):
-            session = self._sessions.pop(session_id, None)
-            if session is not None:
-                try:
-                    session.backend.close()
-                except Exception:
-                    pass
+    async def stop_server(self) -> None:
+        """Drain simulator calls before closing scenes and their executor."""
+        tasks = list(self._inflight_tasks)
+        if self._request_processor_task is not None:
+            tasks.append(self._request_processor_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        backends = [session.backend for session in self._sessions.values()]
+        backends.extend(backend for _, backend in self._idle_backends)
+        self._sessions.clear()
+        self._idle_backends.clear()
+        for backend in backends:
+            try:
+                await self._run_in_executor(backend.close)
+            except Exception as exc:
+                self.log_warning(f"Closing embodied simulator failed: {exc!r}")
         if self._executor is not None:
-            self._executor.shutdown(wait=False)
+            self._executor.shutdown(wait=True)
             self._executor = None
+        self._request_processor_task = None
 
     def _create_backend(self, spec: dict[str, Any]) -> Any:
         if self._backend_factory is not None:
@@ -292,16 +322,29 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 seed=self._seed,
             )
         if embodiment == "robodojo":
-            from rlinf.envs.sim.robodojo.vlm_action import execute_action
+            from rlinf.envs.sim.robodojo.vlm_backend import RoboDojoEpisodeBackend
 
-            raise NotImplementedError(
-                f"RoboDojo backend requires Isaac Sim / cuRobo ({execute_action.__module__})"
+            return RoboDojoEpisodeBackend(
+                spec,
+                python=str(self._robodojo["python"]),
+                assets_root=str(self._robodojo["assets_root"]),
+                log_dir=str(self._robodojo["log_dir"]),
+                render_gpu=self._local_hardware_ranks[0],
+                library_path=str(self._robodojo.get("library_path", "")),
+                timeout_s=float(self._robodojo.get("timeout_s", 660)),
+                max_episode_steps=int(self._robodojo.get("max_episode_steps", 700)),
             )
         raise ValueError(f"Unsupported embodied_env embodiment: {embodiment!r}")
 
     async def _run_in_executor(self, fn: Callable[..., Any], *args: Any) -> Any:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, fn, *args)
+        future = loop.run_in_executor(self._executor, fn, *args)
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # A scene must not close while its simulator thread is still using it.
+            await asyncio.gather(future, return_exceptions=True)
+            raise
 
     async def handle_request(self, request: ToolChannelRequest) -> ToolChannelResponse:
         """Process one session_start / execute / session_end request."""
@@ -319,27 +362,64 @@ class EmbodiedEnvToolWorker(ToolWorker):
     async def _handle_session_start(
         self, request: ToolChannelRequest
     ) -> ToolChannelResponse:
-        if request.session_id in self._sessions:
+        if (
+            request.session_id in self._sessions
+            or request.session_id in self._starting_sessions
+        ):
             return ToolChannelResponse(
                 success=False,
                 result=f"session {request.session_id!r} already exists",
             )
-        if self._semaphore is not None:
-            await self._semaphore.acquire()
-        spec = dict(request.tool_args or {})
+        started = asyncio.Event()
+        self._starting_sessions[request.session_id] = started
+        acquired = False
+        backend = None
         try:
-            backend = self._create_backend(spec)
-            initial_obs = await self._run_in_executor(backend.open)
-            self._sessions[request.session_id] = _ActiveEnvSession(backend=backend)
-            return ToolChannelResponse(success=True, result=initial_obs)
-        except Exception as exc:
+            spec = dict(request.tool_args or {})
+            pool_key = json.dumps(
+                [
+                    spec.get("embodiment", "libero"),
+                    spec["task_suite_name"],
+                    spec["task_id"],
+                    spec.get("config_name"),
+                ]
+            )
             if self._semaphore is not None:
+                await self._semaphore.acquire()
+                acquired = True
+            for index, (key, idle) in enumerate(self._idle_backends):
+                if key == pool_key:
+                    self._idle_backends.pop(index)
+                    backend = idle
+                    initial_obs = await self._run_in_executor(backend.reset, spec)
+                    break
+            else:
+                backend = self._create_backend(spec)
+                initial_obs = await self._run_in_executor(backend.open)
+            self._sessions[request.session_id] = _ActiveEnvSession(
+                backend=backend, pool_key=pool_key
+            )
+            return ToolChannelResponse(success=True, result=initial_obs)
+        except BaseException as exc:
+            if backend is not None:
+                try:
+                    await self._run_in_executor(backend.close)
+                except Exception as close_error:
+                    self.log_warning(
+                        f"Closing failed simulator startup: {close_error!r}"
+                    )
+            if acquired:
                 self._semaphore.release()
+            if not isinstance(exc, Exception):
+                raise
             self.log_error(
                 f"EmbodiedEnvToolWorker session_start failed for "
                 f"{request.session_id}: {exc!r}"
             )
             return ToolChannelResponse(success=False, result=str(exc))
+        finally:
+            self._starting_sessions.pop(request.session_id)
+            started.set()
 
     async def _handle_execute(self, request: ToolChannelRequest) -> ToolChannelResponse:
         if request.tool_name not in (None, self.TOOL_NAME):
@@ -360,6 +440,7 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 step_result = await self._run_in_executor(session.backend.step, action)
             return ToolChannelResponse(success=True, result=step_result)
         except Exception as exc:
+            session.healthy = False
             self.log_error(
                 f"EmbodiedEnvToolWorker execute failed for "
                 f"{request.session_id}: {exc!r}"
@@ -369,12 +450,21 @@ class EmbodiedEnvToolWorker(ToolWorker):
     async def _handle_session_end(
         self, request: ToolChannelRequest
     ) -> ToolChannelResponse:
+        started = self._starting_sessions.get(request.session_id)
+        if started is not None:
+            await started.wait()
         session = self._sessions.pop(request.session_id, None)
         if session is None:
             return ToolChannelResponse(success=True, result={"closed": False})
         try:
             async with session.lock:
-                await self._run_in_executor(session.backend.close)
+                if session.healthy and self._max_idle_envs:
+                    self._idle_backends.append((session.pool_key, session.backend))
+                    while len(self._idle_backends) > self._max_idle_envs:
+                        _, evicted = self._idle_backends.pop(0)
+                        await self._run_in_executor(evicted.close)
+                else:
+                    await self._run_in_executor(session.backend.close)
         except Exception as exc:
             self.log_warning(
                 f"EmbodiedEnvToolWorker session_end failed for "
@@ -392,9 +482,10 @@ class EmbodiedEnvToolWorker(ToolWorker):
         ).async_wait()
 
     async def _process_requests(self) -> None:
+        routing = {"key": self._rank} if self._env_worker_count > 1 else {}
         while True:
             request: ToolChannelRequest = await self.input_channel.get(
-                async_op=True
+                async_op=True, **routing
             ).async_wait()
             task = asyncio.create_task(self._dispatch_and_reply(request))
             self._inflight_tasks.add(task)

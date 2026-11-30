@@ -28,13 +28,17 @@ algorithm:
     down_sampling_config:
       reject_equal_reward: False
   sampling_params:
+    presence_penalty: 0.0
     max_new_tokens: 4096
 
 agentloop:
   max_turns: 16
+  max_thinking_tokens: null
+  action_token_reserve: 1024
 
 tools:
   embodied_env:
+    num_workers: 1
     max_concurrent_envs: 1
 
 rollout:
@@ -49,6 +53,9 @@ rollout:
     decode_log_interval: 100
     max_mamba_cache_size: 8
     reasoning_effort: low
+    enable_strict_thinking: False
+    reasoning_parser: null
+    grammar_backend: null
     response_budget: 24576
   model:
     reasoning_effort: low
@@ -62,10 +69,13 @@ actor:
 distill:
   gpu_id: null
   num_episodes: 2
+  max_concurrent_episodes: 1
   output_dir: ./results/pear-distill/collect
   successes_per_task: null
   max_attempts_per_task: 200
   student_model: null
   student_max_length: 32768
+  shared_schedule_dir: null
+  worker_index: null
   resume: False
   episode_timeout_s: 3600
