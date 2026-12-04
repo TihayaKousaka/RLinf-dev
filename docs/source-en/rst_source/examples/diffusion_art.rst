@@ -338,12 +338,15 @@ Train OpenPI π₀ on complete LIBERO trajectories. Start with natural-anchor gr
    * - Suite
      - Natural Anchor
      - State Clusters
+     - Sampled Denoising Steps
    * - Object
      - ``libero_object_0_art_openpi``
      - ``libero_object_0_art_cluster_openpi``
+     - ``libero_object_0_art_fast_openpi``
    * - Spatial
      - ``libero_spatial_0_art_openpi``
      - ``libero_spatial_0_art_cluster_openpi``
+     - ``libero_spatial_0_art_fast_openpi``
 
 Each configuration trains task 0 for 50 rounds by default.
 
@@ -355,6 +358,28 @@ Choose a Grouping Method
 **State clusters** (``algorithm.art_grouping=cluster``) compare actions at nearby states within the same task. Only states assigned to a cluster contribute to training updates, so check coverage with ``train/actor/cluster_row_frac``.
 
 This mode supports ``libero_object``, ``libero_spatial``, and ``libero_10`` (use the ``RLinf/RLinf-Pi0-LIBERO-Long-SFT`` checkpoint for ``libero_10``).
+
+Reduce Update Cost
+~~~~~~~~~~~~~~~~~~
+
+The sampled-step recipes keep every trajectory decision and set ``algorithm.art_timestep_fraction=0.5`` to train on two randomly selected denoising states per decision. Action generation and anchors still use all four denoising steps. Set the fraction to ``0.25`` to train on one state, or ``1.0`` to train on all four. Subsampling increases gradient noise; compare evaluation success and update time with the full-step recipe.
+
+With ``actor.model.openpi.train_expert_only=True``, ART reuses the frozen vision/language prefix encoding across selected denoising states within each microbatch. Training the vision/language backbone recomputes the prefix for each state.
+
+Estimate State Anchors
+~~~~~~~~~~~~~~~~~~~~~~~
+
+``algorithm.art_anchor_num_pairs`` controls the number of independent antithetic noise pairs used to estimate each state's mean action chunk. The default is ``1``; compare ``1``, ``2``, and ``4`` with the same sampled-step recipe. Each pair follows both positive and negative noise through all four ODE steps. The rollout shares reference noise across states and ranks of a policy version and reuses the observation's prefix encoding.
+
+More pairs increase suffix computation and cache memory. Measure the prediction-time overhead before choosing a larger value. For example, train the sampled-step Object task 0 recipe with two pairs:
+
+.. code-block:: bash
+
+   bash examples/embodiment/run_embodiment.sh libero_object_0_art_fast_openpi \
+     actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+     algorithm.art_anchor_num_pairs=2
+
+For a frozen-policy comparison, ``toolkits/art_anchor_probe.py`` reads a pre-update SFT rollout batch and reports masked action MSE, guidance-direction agreement, prediction timings, and peak memory. It compares nested one-, two-, and four-pair estimates with two independent 32-pair references, evaluated in smaller blocks. Prediction timings include prefix encoding, action sampling, anchors, and decoding; simulator interaction and input repacking are measured by the training run's rollout timer.
 
 Setup and Run
 ~~~~~~~~~~~~~
@@ -394,6 +419,13 @@ The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate a
          bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_cluster_openpi \
            actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
            'env.train.task_id_filter=[6]' 'env.eval.task_id_filter=[6]'
+
+      To keep full trajectories and train on two denoising states per decision, use the sampled-step recipe:
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_object_0_art_fast_openpi \
+           actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       To choose another single task, change both task filters. Evaluation runs every ten rounds; logs are written to ``logs/<timestamp>-<config>/``.
 

@@ -17,6 +17,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
+from rlinf.algorithms.diffusion.art import sample_art_anchor_noise
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
@@ -26,10 +27,10 @@ class ARTMultiStepRolloutWorker(MultiStepRolloutWorker):
     def _art_anchor_noise(self) -> torch.Tensor:
         """Use one reference across all states and ranks of a policy version."""
         seed = int(self.cfg.actor.seed) * 1_000_003 + int(self.version)
-        return torch.randn(
-            self.hf_model.action_horizon,
-            self.hf_model.model_action_dim,
-            generator=torch.Generator().manual_seed(seed),
+        return sample_art_anchor_noise(
+            (self.hf_model.action_horizon, self.hf_model.model_action_dim),
+            num_pairs=self.cfg.algorithm.get("art_anchor_num_pairs", 1),
+            seed=seed,
         )
 
     def predict(

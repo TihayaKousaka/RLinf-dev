@@ -70,6 +70,16 @@ class Pi0RLConfig:
             )
 
 
+@dataclasses.dataclass(frozen=True)
+class _ARTPrefixCache:
+    """Frozen observation encoding owned by one ART microbatch."""
+
+    observation: Observation
+    prefix_out: torch.Tensor
+    prefix_mask: torch.Tensor
+    kv_cache: tuple
+
+
 class Pi0RL(EnvIO, Pi0):
     """Flow RL (PPO / GRPO / NFT / ART) inheriting vendored Pi0."""
 
@@ -375,34 +385,48 @@ class Pi0RL(EnvIO, Pi0):
         kv_cache: tuple,
         prefix_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Average the ODE endpoints of ``+reference_noise`` and ``-reference_noise``.
+        """Average antithetic ODE endpoints using the rollout's frozen prefix.
 
-        Every row shares the reference noise, so the anchor depends on the
-        observation and estimates its mean executed chunk; two endpoints need
-        not equal the true mean. It draws no random numbers, so enabling it
-        leaves sampled actions unchanged.
+        Accepts shared noise shaped ``[horizon, dimensions]`` or
+        ``[pairs, horizon, dimensions]``. Pairs are batched at every ODE step;
+        the original prefix cache and action-sampling RNG remain unchanged.
         """
-        shape = (
-            observation.state.shape[0],
-            self.action_horizon,
-            self.model_action_dim,
-        )
-        try:
-            reference = torch.broadcast_to(
-                reference_noise.to(device=self.device, dtype=torch.float32), shape
-            )
-        except RuntimeError as error:
+        expected = (self.action_horizon, self.model_action_dim)
+        if (
+            reference_noise.ndim not in (2, 3)
+            or tuple(reference_noise.shape[-2:]) != expected
+            or (reference_noise.ndim == 3 and reference_noise.shape[0] == 0)
+        ):
             raise ValueError(
-                f"art_anchor_noise must broadcast to {shape}, "
-                f"got {tuple(reference_noise.shape)}."
-            ) from error
-        endpoint_sum = sum(
-            self._flow_ode_endpoint(
-                observation, sign * reference, kv_cache, prefix_mask
+                f"art_anchor_noise must have shape {expected} or [pairs, {expected[0]}, "
+                f"{expected[1]}] with pairs > 0, got {tuple(reference_noise.shape)}."
             )
-            for sign in (1.0, -1.0)
+        reference = reference_noise.to(device=self.device, dtype=torch.float32)
+        if reference.ndim == 2:
+            reference = reference.unsqueeze(0)
+        pair_count = reference.shape[0]
+        paths = 2 * pair_count
+        batch_size = observation.state.shape[0]
+        noise = torch.stack((reference, -reference), dim=1).flatten(0, 1)
+        noise = noise.unsqueeze(0).expand(batch_size, -1, -1, -1).flatten(0, 1)
+        anchor_observation = dataclasses.replace(
+            observation, state=observation.state.repeat_interleave(paths, dim=0)
         )
-        anchor = 0.5 * endpoint_sum
+        anchor_cache = tuple(
+            tuple(value.repeat_interleave(paths, dim=0) for value in layer)
+            for layer in kv_cache
+        )
+        endpoints = self._flow_ode_endpoint(
+            anchor_observation,
+            noise,
+            anchor_cache,
+            prefix_mask.repeat_interleave(paths, dim=0),
+        )
+        anchor = (
+            endpoints.float()
+            .reshape(batch_size, paths, self.action_horizon, self.model_action_dim)
+            .mean(dim=1)
+        )
         return anchor[:, : self.action_chunk, : self.action_env_dim].contiguous()
 
     def _flow_ode_endpoint(
@@ -655,27 +679,51 @@ class Pi0RL(EnvIO, Pi0):
     def art_forward(
         self, forward_inputs: dict[str, torch.Tensor], **kwargs
     ) -> dict[str, Any]:
-        """Predict ART velocities over the full cached denoising state."""
-        return self._velocity_forward(forward_inputs, kwargs["art_inputs"], False)
+        """Predict ART velocities and return a reusable frozen-VLM prefix cache.
+
+        Pass the returned ``prefix_cache`` in ``art_inputs`` for subsequent
+        timesteps of the same microbatch. Trainable VLMs recompute the prefix.
+        """
+        return self._velocity_forward(
+            forward_inputs,
+            kwargs["art_inputs"],
+            False,
+            cache_prefix=self.rl_cfg.train_expert_only,
+        )
 
     def _velocity_forward(
         self,
         forward_inputs: dict[str, torch.Tensor],
-        state_inputs: dict[str, torch.Tensor],
+        state_inputs: dict[str, Any],
         compute_values: bool,
+        *,
+        cache_prefix: bool = False,
     ) -> dict[str, Any]:
-        observation = self._observation_from_forward_inputs(forward_inputs)
         device = self.device
         x_t = state_inputs["x_t"].to(device)
         t = state_inputs["timesteps"].to(device)
         if t.dim() > 1:
             t = t.reshape(t.shape[0], -1)[:, 0]
-        prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
-            observation
-        )
+        prefix_cache = state_inputs.get("prefix_cache") if cache_prefix else None
+        if prefix_cache is None:
+            observation = self._observation_from_forward_inputs(forward_inputs)
+            prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
+                observation
+            )
+            if cache_prefix:
+                prefix_cache = _ARTPrefixCache(
+                    observation, prefix_out, prefix_mask, kv_cache
+                )
+        else:
+            observation = prefix_cache.observation
+            prefix_out = prefix_cache.prefix_out
+            prefix_mask = prefix_cache.prefix_mask
+            kv_cache = prefix_cache.kv_cache
         suffix_act = self.run_suffix(observation, x_t, t, kv_cache, prefix_mask)
         v_theta = self.velocity_from_suffix(suffix_act)
         result: dict[str, Any] = {"v_theta": v_theta, "x_t": x_t, "timesteps": t}
+        if cache_prefix:
+            result["prefix_cache"] = prefix_cache
         if compute_values and self.rl_cfg.add_value_head:
             if self.rl_cfg.value_after_vlm:
                 result["values"] = rl_sampler.value_from_prefix(

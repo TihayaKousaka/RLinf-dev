@@ -2068,7 +2068,13 @@ def validate_embodied_cfg(cfg):
         assert algorithm_cfg.get("art_zero_signal_mode", "exact") == "exact", (
             "Scalar DiffusionART requires algorithm.art_zero_signal_mode='exact'."
         )
+        anchor_pairs = algorithm_cfg.get("art_anchor_num_pairs", 1)
+        assert type(anchor_pairs) is int and anchor_pairs > 0, (
+            "algorithm.art_anchor_num_pairs must be a positive integer, "
+            f"got {anchor_pairs!r}."
+        )
         supported_art_options = {
+            "art_anchor_num_pairs",
             "art_updates_per_rollout",
             "art_covariance_reduction",
             "art_direction_mode",

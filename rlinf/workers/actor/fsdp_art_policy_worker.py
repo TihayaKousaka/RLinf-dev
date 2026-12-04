@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
+
 import numpy as np
 import torch
 
@@ -163,6 +165,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
                 guidance_magnitude = forward_inputs["art_guidance_magnitude"].to(
                     self.device
                 )
+                prefix_cache = None
                 for timestep_index in range(num_train_timesteps):
                     backward_index += 1
                     backward_ctx = self.before_micro_batch(
@@ -171,12 +174,13 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
                             backward_index == self.gradient_accumulation
                         ),
                     )
-                    loss, step_metrics = self._art_forward_and_loss(
+                    loss, step_metrics, prefix_cache = self._art_forward_and_loss(
                         forward_inputs,
                         model_inputs,
                         guidance_direction,
                         guidance_magnitude,
                         timestep_index,
+                        prefix_cache,
                     )
                     update_mask_counts += torch.tensor(
                         [
@@ -200,6 +204,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
                         self.grad_scaler.scale(scaled_loss).backward()
                     append_to_dict(metrics, step_metrics)
                     del loss, scaled_loss, step_metrics
+                del prefix_cache
 
             self.torch_platform.empty_cache()
             grad_norm, lr_list = self.optimizer_step()
@@ -480,6 +485,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
                     ),
                     self.device,
                 )
+                prefix_cache = None
                 for timestep_index in range(timestep_count):
                     with self.amp_context:
                         output = self.model(
@@ -490,10 +496,15 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
                                 "timesteps": sigmas[rows, timestep_index].to(
                                     self.device
                                 ),
+                                "prefix_cache": prefix_cache,
                             },
                             compute_values=False,
                         )
-                    yield rows, timestep_index, output["v_theta"].detach()
+                    prefix_cache = output.get("prefix_cache")
+                    velocity = output["v_theta"].detach()
+                    del output
+                    yield rows, timestep_index, velocity
+                del prefix_cache
         finally:
             self.model.train(was_training)
 
@@ -504,7 +515,8 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
         guidance_direction: torch.Tensor,
         guidance_magnitude: torch.Tensor,
         timestep_index: int,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+        prefix_cache: Any,
+    ) -> tuple[torch.Tensor, dict[str, float], Any]:
         states = forward_inputs["art_states"][:, timestep_index].to(self.device)
         sigmas = forward_inputs["art_sigmas"][:, timestep_index].to(self.device)
         sigmas_next = forward_inputs["art_sigmas_next"][:, timestep_index].to(
@@ -518,7 +530,11 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
             output = self.model(
                 forward_type=ForwardType.ART,
                 forward_inputs=model_inputs,
-                art_inputs={"x_t": states, "timesteps": sigmas},
+                art_inputs={
+                    "x_t": states,
+                    "timesteps": sigmas,
+                    "prefix_cache": prefix_cache,
+                },
                 compute_values=False,
             )
         coordinate_mask = forward_inputs.get("art_coordinate_mask")
@@ -528,7 +544,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
             chunk, dims = guidance_direction.shape[1:]
             velocity = velocity[:, :chunk, :dims]
             old_velocity = old_velocity[:, :chunk, :dims]
-        return compute_art_loss(
+        loss, metrics = compute_art_loss(
             velocity,
             old_velocity,
             sigmas,
@@ -538,6 +554,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
             config=self.cfg.algorithm,
             coordinate_mask=coordinate_mask,
         )
+        return loss, metrics, output.get("prefix_cache")
 
     @classmethod
     def _index_nested(cls, value, indices: torch.Tensor):

@@ -44,6 +44,7 @@ algorithm:
   log_group_success_metrics: True
   art_updates_per_rollout: 2
   art_grouping: index
+  art_anchor_num_pairs: 1
   art_cluster_radius: 1.0
   art_cluster_min_size: 4
   art_reward_reduction: sum

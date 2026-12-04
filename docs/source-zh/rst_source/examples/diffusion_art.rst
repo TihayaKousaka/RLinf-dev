@@ -309,12 +309,15 @@ LIBERO Object 与 Spatial
    * - 任务套件
      - 自然锚点
      - 状态聚类
+     - 去噪步抽样
    * - Object
      - ``libero_object_0_art_openpi``
      - ``libero_object_0_art_cluster_openpi``
+     - ``libero_object_0_art_fast_openpi``
    * - Spatial
      - ``libero_spatial_0_art_openpi``
      - ``libero_spatial_0_art_cluster_openpi``
+     - ``libero_spatial_0_art_fast_openpi``
 
 各配置默认训练 task 0，共 50 轮。
 
@@ -326,6 +329,28 @@ LIBERO Object 与 Spatial
 **状态聚类**\ （``algorithm.art_grouping=cluster``）比较同一任务中相近状态下的动作。只有成功入簇的状态参与参数更新，可通过 ``train/actor/cluster_row_frac`` 查看覆盖率。
 
 该模式支持 ``libero_object``、``libero_spatial`` 和 ``libero_10``\ （``libero_10`` 需使用 ``RLinf/RLinf-Pi0-LIBERO-Long-SFT`` checkpoint）。
+
+减少更新耗时
+~~~~~~~~~~~~
+
+去噪步抽样配方保留全轨迹的决策，将 ``algorithm.art_timestep_fraction`` 设为 ``0.5``，每个决策随机选两个去噪状态参与训练。生成动作和估计 anchor 仍走完 4 个去噪步。设为 ``0.25`` 可只训练一个状态，设为 ``1.0`` 则训练全部 4 个。抽样会增加梯度噪声，需要对比完整去噪步配方的评估成功率和更新耗时。
+
+``actor.model.openpi.train_expert_only=True`` 时，ART 在每个 microbatch 内只编码一次图像和文本，供选中的去噪状态共用。训练视觉语言主干时，每个去噪状态仍单独编码。
+
+估计状态锚点
+~~~~~~~~~~~~
+
+``algorithm.art_anchor_num_pairs`` 控制每个状态估计平均动作 chunk 使用的正负噪声对数，默认为 ``1``。可在同一个去噪步抽样配方上比较 ``1``、``2`` 和 ``4``。每对噪声的正、负两条路径都执行完整的四步 ODE；同一策略版本的所有状态和 rank 共享参考噪声，并复用观测的前缀编码。
+
+增加噪声对数会增加后缀计算和缓存显存，选取较大值前先测量预测耗时。例如，用两对噪声训练去噪步抽样的 Object task 0 配方：
+
+.. code-block:: bash
+
+   bash examples/embodiment/run_embodiment.sh libero_object_0_art_fast_openpi \
+     actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+     algorithm.art_anchor_num_pairs=2
+
+冻结策略后，可用 ``toolkits/art_anchor_probe.py`` 读取更新前的 SFT rollout batch，测量有效动作坐标上的 MSE、引导方向一致性、预测耗时和显存峰值。探针对比前缀一致的一对、两对和四对噪声估计，并分块计算两套独立的 32 对噪声参考。预测耗时包含前缀编码、动作采样、锚点和动作解码；环境交互及输入重打包耗时由训练的 rollout 计时器记录。
 
 安装与运行
 ~~~~~~~~~~
@@ -365,6 +390,13 @@ LIBERO Object 与 Spatial
          bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_cluster_openpi \
            actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
            'env.train.task_id_filter=[6]' 'env.eval.task_id_filter=[6]'
+
+      保留全轨迹、每次决策只训练两个去噪状态时，改用去噪步抽样配方：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_object_0_art_fast_openpi \
+           actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       训练其他单任务时，同时修改两个任务过滤器。每 10 轮评估一次，日志保存在 ``logs/<timestamp>-<config>/``。
 

@@ -24,6 +24,32 @@ _ART_LOSS_SPACES = ("velocity_linear_sigma", "velocity_uniform")
 _ART_MASK_METRICS = ("sde_kl", "fixed_mse")
 
 
+def sample_art_anchor_noise(
+    shape: tuple[int, int], *, num_pairs: int, seed: int
+) -> torch.Tensor:
+    """Draw shared Gaussian references with stable prefixes across pair counts.
+
+    Args:
+        shape: Action horizon and model action dimension.
+        num_pairs: Number of independent antithetic pairs.
+        seed: Reference seed shared by all states and ranks of a policy version.
+
+    Returns:
+        CPU noise with shape ``[num_pairs, horizon, dimensions]``.
+    """
+    return torch.stack(
+        [
+            torch.randn(
+                *shape,
+                generator=torch.Generator().manual_seed(
+                    (seed + pair * 1_000_000_007) % (2**63 - 1)
+                ),
+            )
+            for pair in range(num_pairs)
+        ]
+    )
+
+
 @torch.no_grad()
 def prepare_art_training_inputs(
     forward_inputs: dict[str, torch.Tensor],

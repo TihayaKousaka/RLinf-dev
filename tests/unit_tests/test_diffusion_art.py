@@ -35,6 +35,7 @@ from rlinf.algorithms.diffusion.art import (
     compute_art_loss,
     prepare_art_training_inputs,
     prompt_disjoint_windows,
+    sample_art_anchor_noise,
     select_art_training_timesteps,
     validate_art_rollout,
 )
@@ -328,8 +329,10 @@ def _art_trajectory_worker():
     return worker
 
 
-def test_art_trajectory_preparation_preserves_episode_windows_and_timesteps():
+@pytest.mark.parametrize("fraction", [0.25, 0.5, 1.0])
+def test_art_trajectory_preparation_preserves_episode_windows_and_timesteps(fraction):
     worker = _art_trajectory_worker()
+    worker.cfg.algorithm.art_timestep_fraction = fraction
     generator = torch.Generator().manual_seed(7)
     metrics, active, windows = worker._prepare_art_trajectory_training_inputs(generator)
     assert active
@@ -350,7 +353,8 @@ def test_art_trajectory_preparation_preserves_episode_windows_and_timesteps():
     assert "art_old_velocity" not in inputs
     torch.testing.assert_close(inputs["art_sigmas"], 1 - selected / 4)
     torch.testing.assert_close(inputs["art_sigmas_next"], 0.75 - selected / 4)
-    assert selected.shape == (rows, 2)
+    assert selected.shape == (rows, int(4 * fraction))
+    assert all(len(row.unique()) == selected.shape[1] for row in selected)
     for window in windows:
         batch = worker._index_nested(worker.rollout_batch, window)
         replay = worker._model_forward_inputs(batch["forward_inputs"])
@@ -388,6 +392,7 @@ def art_config_cluster(monkeypatch, request):
     )
     cluster = SimpleNamespace(get_node_group=lambda: group)
     monkeypatch.setattr("rlinf.config.Cluster", lambda **kwargs: cluster)
+    return request.param
 
 
 @pytest.mark.parametrize(
@@ -395,7 +400,7 @@ def art_config_cluster(monkeypatch, request):
     [
         (f"libero_{suite}_0_art{mode}_openpi", f"libero_{suite}")
         for suite in ("object", "spatial")
-        for mode in ("", "_cluster")
+        for mode in ("", "_cluster", "_fast")
     ],
 )
 @pytest.mark.parametrize("num_envs", [64, 128])
@@ -434,7 +439,9 @@ def test_openpi_art_recipe_composes_with_matching_batch_budget(
     )
     assert cfg.actor.model.openpi.is_nft is False
     assert cfg.actor.model.num_steps == 4
-    assert cfg.algorithm.art_timestep_fraction == 1.0
+    assert cfg.algorithm.art_timestep_fraction == (
+        0.5 if "_fast" in config_name else 1.0
+    )
     assert cfg.actor.optim.use_fp32_master_params
     assert (
         cfg.env.train.init_params.ignore_done and cfg.env.eval.init_params.ignore_done
@@ -588,6 +595,19 @@ def _tiny_art_pi0():
     model._input_transform_fn = lambda data: data
     model._output_transform_fn = lambda data: {"actions": data["actions"][..., :2] * 10}
     return model, config
+
+
+def _pi0_forward_inputs(observation):
+    return {
+        "obs_state": observation.state,
+        "tokenized_prompt": observation.tokenized_prompt,
+        "tokenized_prompt_mask": observation.tokenized_prompt_mask,
+        **{f"obs_image__{key}": value for key, value in observation.images.items()},
+        **{
+            f"obs_image_mask__{key}": value
+            for key, value in observation.image_masks.items()
+        },
+    }
 
 
 @pytest.fixture
@@ -1007,13 +1027,15 @@ def test_image_video_art_configs_validate_after_libero_integration(
         validate_cfg(cfg)
 
 
+@pytest.mark.parametrize("num_pairs", [1, 2, 4])
 def test_openpi_art_anchor_depends_on_state_and_leaves_sampling_unchanged(
     single_thread_eager_torch,
+    num_pairs,
 ):
     model, config = _tiny_art_pi0()
     model.eval()
     observation = config.fake_obs(batch_size=2)
-    reference = torch.randn(4, 4, generator=torch.Generator().manual_seed(5))
+    reference = sample_art_anchor_noise((4, 4), num_pairs=num_pairs, seed=5)
     with torch.no_grad():
         torch.manual_seed(0)
         actions, plain = model._predict_train(
@@ -1032,21 +1054,46 @@ def test_openpi_art_anchor_depends_on_state_and_leaves_sampling_unchanged(
         endpoints = [
             model._predict_train(
                 observation,
-                noise=sign * reference.expand(2, -1, -1),
+                noise=sign * pair.expand(2, -1, -1),
                 rng=None,
                 compute_values=False,
             )[1]["forward_inputs"]["art_endpoint"]
+            for pair in reference
             for sign in (1, -1)
         ]
+        prefix_out, prefix_mask, cache = model.build_prefix_cache(observation)
+        cache_before = [[value.clone() for value in layer] for layer in cache]
+        batched_anchor = model._art_anchor(observation, reference, cache, prefix_mask)
+        torch.testing.assert_close(
+            batched_anchor, anchored["forward_inputs"]["art_anchor"]
+        )
+        if num_pairs == 1:
+            legacy_shape = model._art_anchor(
+                observation, reference[0], cache, prefix_mask
+            )
+            torch.testing.assert_close(
+                legacy_shape, anchored["forward_inputs"]["art_anchor"]
+            )
+        for before_layer, after_layer in zip(cache_before, cache):
+            for before, after in zip(before_layer, after_layer):
+                torch.testing.assert_close(before, after, rtol=0, atol=0)
     assert torch.equal(actions, anchored_actions)
+    torch.testing.assert_close(
+        plain["forward_inputs"]["art_states"],
+        anchored["forward_inputs"]["art_states"],
+        rtol=0,
+        atol=0,
+    )
     assert "art_anchor" not in plain["forward_inputs"]
     anchor = anchored["forward_inputs"]["art_anchor"]
     assert anchor.shape == anchored["forward_inputs"]["art_endpoint"].shape
-    torch.testing.assert_close(anchor, 0.5 * (endpoints[0] + endpoints[1]))
+    torch.testing.assert_close(
+        anchor, torch.stack(endpoints).mean(0), rtol=1e-5, atol=1e-6
+    )
     # Identical observations share an anchor while their sampled chunks differ.
     torch.testing.assert_close(anchor[0], anchor[1])
     assert not torch.equal(actions[0], actions[1])
-    with pytest.raises(ValueError, match="must broadcast"):
+    with pytest.raises(ValueError, match="must have shape"):
         model._predict_train(
             observation,
             noise=None,
@@ -1063,6 +1110,58 @@ def test_openpi_art_anchor_depends_on_state_and_leaves_sampling_unchanged(
             compute_values=False,
             art_anchor_noise=reference,
         )
+
+
+def test_art_anchor_noise_preserves_pair_prefixes_and_global_rng():
+    before = torch.get_rng_state()
+    one = sample_art_anchor_noise((4, 3), num_pairs=1, seed=13)
+    two = sample_art_anchor_noise((4, 3), num_pairs=2, seed=13)
+    four = sample_art_anchor_noise((4, 3), num_pairs=4, seed=13)
+    assert torch.equal(before, torch.get_rng_state())
+    assert torch.equal(one, two[:1])
+    assert torch.equal(two, four[:2])
+    assert torch.equal(
+        one[0], torch.randn(4, 3, generator=torch.Generator().manual_seed(13))
+    )
+    assert not torch.equal(four[0], four[1])
+
+
+@pytest.mark.parametrize("num_pairs", [0, -1, 1.5, True])
+def test_openpi_art_rejects_invalid_anchor_pair_counts(
+    monkeypatch, art_config_cluster, num_pairs
+):
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(config_name="libero_object_0_art_fast_openpi")
+    cfg.algorithm.art_anchor_num_pairs = num_pairs
+    with pytest.raises(
+        AssertionError, match="art_anchor_num_pairs must be a positive integer"
+    ):
+        validate_cfg(cfg)
+
+
+@pytest.mark.parametrize("num_pairs", [1, 2, 4, 32])
+def test_openpi_art_composes_anchor_pair_counts(
+    monkeypatch, art_config_cluster, num_pairs
+):
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    gpus = ",".join(str(rank) for rank in range(art_config_cluster))
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(
+            config_name="libero_spatial_0_art_fast_openpi",
+            overrides=[
+                f'cluster.component_placement={{actor\\,env\\,rollout:"{gpus}"}}',
+                f"algorithm.art_anchor_num_pairs={num_pairs}",
+                "env.train.task_id_filter=[9]",
+                "env.eval.task_id_filter=[9]",
+            ],
+        )
+    cfg = validate_cfg(cfg)
+    assert cfg.algorithm.art_anchor_num_pairs == num_pairs
+    assert cfg.algorithm.art_timestep_fraction == 0.5
+    assert cfg.env.train.task_id_filter == cfg.env.eval.task_id_filter == [9]
 
 
 @pytest.mark.parametrize("model_type", ["sd3", "wan_t2v", "wan_ti2v"])
@@ -1132,16 +1231,7 @@ def test_openpi_art_and_nft_share_velocity_but_keep_distinct_horizons(
         model.freeze_vlm()
     model.eval()
     observation = config.fake_obs(batch_size=2)
-    forward_inputs = {
-        "obs_state": observation.state,
-        "tokenized_prompt": observation.tokenized_prompt,
-        "tokenized_prompt_mask": observation.tokenized_prompt_mask,
-        **{f"obs_image__{key}": value for key, value in observation.images.items()},
-        **{
-            f"obs_image_mask__{key}": value
-            for key, value in observation.image_masks.items()
-        },
-    }
+    forward_inputs = _pi0_forward_inputs(observation)
     state_inputs = {"x_t": torch.randn(2, 4, 4), "timesteps": torch.full((2,), 0.5)}
     with torch.no_grad():
         art = model(
@@ -1174,11 +1264,144 @@ def test_openpi_art_and_nft_share_velocity_but_keep_distinct_horizons(
     assert model.action_out_proj.weight.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("train_expert_only", [False, True])
+def test_openpi_art_prefix_cache_preserves_velocities_losses_and_gradients(
+    single_thread_eager_torch, train_expert_only
+):
+    model, config = _tiny_art_pi0()
+    model.rl_cfg = replace(model.rl_cfg, train_expert_only=train_expert_only)
+    if train_expert_only:
+        model.freeze_vlm()
+    model.train()
+    inputs = _pi0_forward_inputs(config.fake_obs(batch_size=2))
+    states = torch.randn(2, 2, 4, 4)
+    sigmas = torch.tensor([[1.0, 0.5], [0.75, 0.25]])
+
+    def evaluate(reuse):
+        model.zero_grad(set_to_none=True)
+        prefix_calls = []
+
+        def count_prefix(module, args):
+            if args[0][0] is not None:
+                prefix_calls.append(1)
+
+        hook = model.llm.register_forward_pre_hook(count_prefix)
+        cache, predictions, losses = None, [], []
+        try:
+            for timestep in range(2):
+                output = model(
+                    forward_type=ForwardType.ART,
+                    forward_inputs=inputs,
+                    art_inputs={
+                        "x_t": states[:, timestep],
+                        "timesteps": sigmas[:, timestep],
+                        "prefix_cache": cache if reuse else None,
+                    },
+                )
+                cache = output.get("prefix_cache")
+                assert (cache is not None) is train_expert_only
+                if cache is not None:
+                    assert not cache.prefix_out.requires_grad
+                velocity = output["v_theta"][:, :2, :2]
+                loss, _ = compute_art_loss(
+                    velocity,
+                    torch.zeros_like(velocity),
+                    sigmas[:, timestep],
+                    sigmas[:, timestep] - 0.25,
+                    torch.ones_like(velocity),
+                    torch.ones(2),
+                    config=OmegaConf.create({"art_corrective_mask_enabled": False}),
+                )
+                predictions.append(velocity.detach().clone())
+                losses.append(loss.detach().clone())
+                (loss / 2).backward()
+        finally:
+            hook.remove()
+        gradients = {
+            name: parameter.grad.clone()
+            for name, parameter in model.named_parameters()
+            if parameter.grad is not None
+        }
+        return predictions, losses, gradients, len(prefix_calls)
+
+    baseline, cached = evaluate(False), evaluate(True)
+    for expected, actual in zip(baseline[:3], cached[:3]):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert baseline[3] == 2
+    assert cached[3] == (1 if train_expert_only else 2)
+    assert cached[2]["action_out_proj.weight"].abs().sum() > 0
+
+
+def test_art_worker_reuses_and_releases_prefix_with_sampled_timesteps(
+    single_thread_eager_torch, cpu_art_backend
+):
+    actor = _cpu_art_actor(cpu_art_backend)
+    model, config = _tiny_art_pi0()
+    model.freeze_vlm()
+    model.eval()
+    observation = config.fake_obs(batch_size=4)
+    decisions = []
+    with torch.no_grad():
+        for _ in range(2):
+            _, result = model._predict_train(
+                observation,
+                noise=None,
+                rng=None,
+                compute_values=False,
+                art_anchor_noise=torch.zeros(4, 4),
+            )
+            decisions.append(
+                {**result["forward_inputs"], **_pi0_forward_inputs(observation)}
+            )
+            observation = replace(observation, state=observation.state + 0.1)
+    actor.rollout_batch["forward_inputs"] = {
+        key: torch.stack([decision[key] for decision in decisions])
+        for key in decisions[0]
+    }
+    actor.rollout_batch["rewards"] = actor.rollout_batch["rewards"].expand(2, -1, -1)
+    actor.rollout_batch["dones"] = torch.zeros(3, 4, 2, dtype=torch.bool)
+    actor.cfg.algorithm.art_timestep_fraction = 0.5
+    actor.cfg.actor.global_batch_size = 4
+    actor.model = model
+    actor.optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, weight_decay=0)
+    actor.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+        actor.optimizer, lambda step: 1
+    )
+    prefix_calls, caches, prepared_shapes = [], [], []
+
+    def count_prefix(module, args):
+        if args[0][0] is not None:
+            prefix_calls.append(1)
+
+    def track_cache(module, args, output):
+        caches.append(weakref.ref(output["prefix_cache"]))
+        prepared_shapes.append(
+            actor.rollout_batch["forward_inputs"]["art_states"].shape
+        )
+
+    prefix_hook = model.llm.register_forward_pre_hook(count_prefix)
+    cache_hook = model.register_forward_hook(track_cache)
+    try:
+        metrics = inspect.unwrap(EmbodiedARTFSDPPolicy.run_training)(actor)
+    finally:
+        prefix_hook.remove()
+        cache_hook.remove()
+    assert actor.rollout_batch is None
+    assert set(prepared_shapes) == {(8, 2, 4, 4)}
+    # Each row is encoded once for the frozen reference and once for training.
+    assert len(prefix_calls) == 16
+    assert len(caches) == 32
+    assert all(reference() is None for reference in caches)
+    assert actor.lr_scheduler.last_epoch == 1
+    assert actor.optimizer.state[model.action_out_proj.weight]["step"].item() == 2
+    assert metrics["actor/active_count"] > 0
+
+
 def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
     from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
 
     worker = object.__new__(ARTMultiStepRolloutWorker)
-    worker.cfg = OmegaConf.create({"actor": {"seed": 3}})
+    worker.cfg = OmegaConf.create({"actor": {"seed": 3}, "algorithm": {}})
     worker.version = 2
     calls = []
     worker.hf_model = SimpleNamespace(
@@ -1189,7 +1412,7 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
         ),
     )
     reference = worker._art_anchor_noise()
-    assert reference.shape == (4, 3)
+    assert reference.shape == (1, 4, 3)
     assert torch.equal(reference, worker._art_anchor_noise())
     worker.version = 3
     assert not torch.equal(reference, worker._art_anchor_noise())
@@ -1340,3 +1563,65 @@ def test_art_state_cluster_constraints():
         assert len(trajectories[members].unique()) == members.sum() == 4
         assert buckets[members].unique().numel() == 1
         assert (features[members] - features[seed]).norm(dim=1).max() <= 0.1
+
+
+def test_art_anchor_probe_uses_complete_groups_and_valid_coordinates():
+    from toolkits.art_anchor_probe import anchor_errors, select_probe_rows
+
+    batch = _cpu_art_rollout()
+    selected = select_probe_rows(batch, group_size=2, num_states=4)
+    assert selected["rows"].tolist() == [0, 1, 2, 3]
+    assert selected["groups"].tolist() == [0, 0, 1, 1]
+    with pytest.raises(ValueError, match="complete group"):
+        select_probe_rows(batch, group_size=2, num_states=1)
+    estimate = torch.tensor([[[1.0, 3.0], [99.0, 99.0]]])
+    reference = torch.zeros_like(estimate)
+    torch.testing.assert_close(
+        anchor_errors(estimate, reference, torch.tensor([[True, False]])),
+        torch.tensor([5.0]),
+    )
+
+
+def test_art_anchor_probe_runs_without_updating_the_policy(
+    single_thread_eager_torch, cpu_art_backend
+):
+    from toolkits.art_anchor_probe import run_probe
+
+    model, config = _tiny_art_pi0()
+    model.eval().requires_grad_(False)
+    observation = config.fake_obs(batch_size=4)
+    with torch.no_grad():
+        _, result = model._predict_train(
+            observation, noise=None, rng=None, compute_values=False
+        )
+    batch = _cpu_art_rollout()
+    batch["forward_inputs"] = {
+        key: value.unsqueeze(0)
+        for key, value in {
+            **result["forward_inputs"],
+            **_pi0_forward_inputs(observation),
+        }.items()
+    }
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    summary, errors, timings = run_probe(
+        model,
+        batch,
+        {"group_size": 2},
+        num_states=4,
+        banks=1,
+        reference_pairs=2,
+        batch_size=2,
+        pair_block_size=2,
+        timing_batch_size=2,
+        timing_repeats=1,
+        seed=42,
+    )
+    assert summary["states"] == 4
+    assert summary["reference_mse_floor"] >= 0
+    assert set(summary["pairs"]) == {1, 2, 4}
+    assert len(errors) == 12
+    assert len(timings) == 6
+    assert all(torch.isfinite(torch.tensor(row["mse"])) for row in errors)
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+    assert all(parameter.grad is None for parameter in model.parameters())

@@ -1,0 +1,10 @@
+defaults:
+  - libero_object_0_art_openpi
+  - _self_
+
+algorithm:
+  art_timestep_fraction: 0.5
+
+runner:
+  logger:
+    experiment_name: "libero_object_0_art_fast_openpi"
